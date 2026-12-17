@@ -11,14 +11,14 @@ Requirements: Hermes Agent `>=1.0.5`, Python `>=3.11`, and `httpx>=0.27,<0.29`.
 Install via Hermes CLI or place the directory under `~/.hermes/plugins/solscope`:
 
 ```bash
-hermes plugins install https://github.com/adityajoshi18vk-art/SolScan
+hermes plugins install https://github.com/adityajoshi18vk-art/solscope
 hermes plugins enable solscope
 ```
 
 Or clone directly into your local Hermes plugins directory:
 
 ```bash
-git clone https://github.com/adityajoshi18vk-art/SolScan ~/.hermes/plugins/solscope
+git clone https://github.com/adityajoshi18vk-art/solscope ~/.hermes/plugins/solscope
 hermes plugins enable solscope
 ```
 

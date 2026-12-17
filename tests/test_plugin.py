@@ -1171,3 +1171,133 @@ def test_large_lamports_preserve_exact_decimal_sol_strings(
     assert acct_res["lamports"] == large_lamports
     assert acct_res["sol_str"] == "1000000000.000000001"
     assert isinstance(acct_res["sol"], float)
+
+
+# ---------------------------------------------------------------------------
+# Head + Tail Log Truncation Regression Tests (#42)
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_and_simulate_keep_head_and_tail_logs_above_max_log_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_secret_scope(monkeypatch, None)
+    logs_85 = [f"Program log line {i}" for i in range(84)] + [
+        "Program Error: Instruction #2 failed with custom program error: 0x1771"
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "getTransaction":
+            result = {
+                "slot": 300,
+                "transaction": {"message": {"accountKeys": [SAMPLE_PUBKEY], "instructions": []}},
+                "meta": {"err": {"InstructionError": [2, {"Custom": 6001}]}, "fee": 5000, "logMessages": logs_85},
+            }
+        else:
+            result = {
+                "context": {"slot": 301},
+                "value": {
+                    "err": {"InstructionError": [2, {"Custom": 6001}]},
+                    "logs": logs_85,
+                    "unitsConsumed": 1500,
+                },
+            }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    rpc.get_client(transport=httpx.MockTransport(handler))
+
+    for raw_json in (
+        tools.solana_analyze_transaction({"signature": VALID_SIG}),
+        tools.solana_simulate_transaction({"transaction_base64": VALID_TX_B64}),
+    ):
+        assert len(raw_json) <= tools.MAX_OUTPUT_CHARS
+        data = json.loads(raw_json)
+        assert data["logs_total"] == 85
+        assert data["logs_truncated"] is True
+        assert data["truncated"] is True
+        assert len(data["logs"]) == tools.MAX_LOG_LINES
+        # Keeps start lines and most lines from the end with exact omission marker.
+        assert data["logs"][0] == "Program log line 0"
+        assert data["logs"][7] == "Program log line 7"
+        assert data["logs"][8] == "... [26 log lines omitted]"
+        assert data["logs"][9] == "Program log line 34"
+        assert data["logs"][-2] == "Program log line 83"
+        assert data["logs"][-1] == "Program Error: Instruction #2 failed with custom program error: 0x1771"
+
+
+def test_analyze_and_simulate_keep_head_and_tail_logs_when_output_ceiling_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_secret_scope(monkeypatch, None)
+    # 85 long log lines (~25KB total) force _enforce_output_ceiling to shrink logs below MAX_LOG_LINES.
+    long_logs_85 = [f"Program log {i:02d}: " + ("X" * 240) for i in range(84)] + [
+        "Program Error: FINAL_FAILURE_REASON_LINE"
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "getTransaction":
+            result = {
+                "slot": 302,
+                "transaction": {
+                    "message": {
+                        "accountKeys": [SAMPLE_PUBKEY],
+                        "instructions": [
+                            {"programId": SAMPLE_PUBKEY_2, "accounts": [SAMPLE_PUBKEY] * 12, "data": "A" * 220}
+                            for _ in range(15)
+                        ],
+                    }
+                },
+                "meta": {"err": {"InstructionError": [0, "Custom"]}, "fee": 5000, "logMessages": long_logs_85},
+            }
+        else:
+            result = {
+                "context": {"slot": 303},
+                "value": {
+                    "err": {"InstructionError": [0, "Custom"]},
+                    "logs": long_logs_85,
+                    "unitsConsumed": 2000,
+                    "innerInstructions": [
+                        {
+                            "index": 0,
+                            "instructions": [
+                                {"programId": SAMPLE_PUBKEY_2, "accounts": [SAMPLE_PUBKEY] * 10, "data": "B" * 200}
+                                for _ in range(15)
+                            ],
+                        }
+                    ],
+                },
+            }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    rpc.get_client(transport=httpx.MockTransport(handler))
+
+    for raw_json in (
+        tools.solana_analyze_transaction({"signature": VALID_SIG}),
+        tools.solana_simulate_transaction({"transaction_base64": VALID_TX_B64}),
+    ):
+        assert len(raw_json) <= tools.MAX_OUTPUT_CHARS
+        assert len(raw_json.encode("utf-8")) <= tools.MAX_OUTPUT_CHARS
+        data = json.loads(raw_json)
+        assert data["logs_total"] == 85
+        assert data["logs_truncated"] is True
+        assert data["truncated"] is True
+        assert len(data["logs"]) < tools.MAX_LOG_LINES
+        assert len(data["logs"]) >= 3
+        assert data["logs"][0].startswith("Program log 00: ")
+        assert data["logs"][-1] == "Program Error: FINAL_FAILURE_REASON_LINE"
+
+        omission_markers = [
+            (idx, line)
+            for idx, line in enumerate(data["logs"])
+            if re.fullmatch(r"\.\.\. \[\d+ log lines? omitted\]", line)
+        ]
+        assert len(omission_markers) == 1
+        marker_idx, marker_line = omission_markers[0]
+        omitted_count = int(re.search(r"(\d+)", marker_line).group(1))  # type: ignore[union-attr]
+        head_kept = marker_idx
+        tail_kept = len(data["logs"]) - marker_idx - 1
+        assert head_kept >= 1
+        assert tail_kept > head_kept
+        assert head_kept + omitted_count + tail_kept == 85

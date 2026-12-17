@@ -154,18 +154,70 @@ def _serialized_size(payload: dict[str, Any]) -> int:
     return max(len(serialized), len(serialized.encode("utf-8")))
 
 
-def _enforce_output_ceiling(payload: dict[str, Any]) -> str:
+def _shrink_logs_keep_ends(
+    logs: list[str],
+    total_logs: int,
+    target_count: int,
+    log_parts: tuple[list[str], list[str]] | None,
+) -> list[str]:
+    """Shrink logs to target_count while keeping start lines, end lines, and omission count."""
+    if log_parts is not None:
+        head_lines, tail_lines = log_parts
+        if tail_lines:
+            src_head, src_tail = head_lines, tail_lines
+        else:
+            src_head = src_tail = head_lines
+    else:
+        src_head = src_tail = logs
+
+    if target_count <= 0 or not src_tail:
+        return []
+
+    effective_total = max(total_logs, len(src_tail))
+    if target_count == 1:
+        return [src_tail[-1]]
+    if target_count == 2:
+        if effective_total <= 2 and src_head is src_tail:
+            return list(src_tail[-2:])
+        omitted = max(1, effective_total - 1)
+        return [f"... [{omitted} log {'line' if omitted == 1 else 'lines'} omitted]", src_tail[-1]]
+
+    h = min(len(src_head), max(1, target_count // 5))
+    t = min(len(src_tail), target_count - h - 1)
+    while h + t >= effective_total and h > 1:
+        h -= 1
+    while h + t >= effective_total and t > 1:
+        t -= 1
+
+    omitted = effective_total - h - t
+    if omitted <= 0:
+        if src_head is src_tail:
+            return list(src_head[:target_count])
+        return [*src_head, *src_tail][:target_count]
+
+    marker = f"... [{omitted} log {'line' if omitted == 1 else 'lines'} omitted]"
+    return [*src_head[:h], marker, *src_tail[-t:]]
+
+
+def _enforce_output_ceiling(
+    payload: dict[str, Any],
+    *,
+    log_parts: tuple[list[str], list[str]] | None = None,
+) -> str:
     """Progressively trim heavy fields so serialized JSON stays within MAX_OUTPUT_CHARS."""
     if _serialized_size(payload) <= MAX_OUTPUT_CHARS:
         return json.dumps(payload)
 
     payload["truncated"] = True
 
-    # First trim logs down to a small diagnostic tail/head before dropping all logs.
+    # First trim logs down to a small head+tail window before dropping other fields.
     while payload.get("logs") and len(payload["logs"]) > 8 and _serialized_size(payload) > MAX_OUTPUT_CHARS:
         logs = payload["logs"]
+        total_logs = int(payload.get("logs_total") or len(logs))
         next_len = max(8, len(logs) // 2)
-        payload["logs"] = logs[:next_len]
+        if next_len >= len(logs):
+            break
+        payload["logs"] = _shrink_logs_keep_ends(logs, total_logs, next_len, log_parts)
         payload["logs_truncated"] = True
 
     while payload.get("inner_instructions") and _serialized_size(payload) > MAX_OUTPUT_CHARS:
@@ -210,8 +262,14 @@ def _enforce_output_ceiling(payload: dict[str, Any]) -> str:
 
     while payload.get("logs") and _serialized_size(payload) > MAX_OUTPUT_CHARS:
         logs = payload["logs"]
-        next_len = len(logs) // 2 if len(logs) > 2 else 0
-        payload["logs"] = logs[:next_len]
+        total_logs = int(payload.get("logs_total") or len(logs))
+        if len(logs) > 4:
+            next_len = max(4, len(logs) // 2)
+        elif len(logs) > 1:
+            next_len = max(1, len(logs) // 2)
+        else:
+            next_len = 0
+        payload["logs"] = _shrink_logs_keep_ends(logs, total_logs, next_len, log_parts)
         payload["logs_truncated"] = True
 
     for detail_key in ("health_detail", "slot_error"):
@@ -698,19 +756,39 @@ def _extract_token_balance_changes(
     return changes[:MAX_BALANCE_CHANGES], total, total > MAX_BALANCE_CHANGES
 
 
-def _extract_logs(raw_logs: Any) -> tuple[list[str], int, bool]:
-    if not isinstance(raw_logs, list):
-        return [], 0, False
-    total = len(raw_logs)
-    logs_truncated = total > MAX_LOG_LINES
-    sanitized_logs: list[str] = []
-    for raw_line in raw_logs[:MAX_LOG_LINES]:
+def _sanitize_log_slice(lines: list[Any]) -> tuple[list[str], bool]:
+    sanitized: list[str] = []
+    any_line_truncated = False
+    for raw_line in lines:
         line_text = raw_line if isinstance(raw_line, str) else str(raw_line)
         clean_line, line_truncated = _sanitize_untrusted_text(line_text, max_len=MAX_LOG_LINE_CHARS)
         if line_truncated:
-            logs_truncated = True
-        sanitized_logs.append(clean_line)
-    return sanitized_logs, total, logs_truncated
+            any_line_truncated = True
+        sanitized.append(clean_line)
+    return sanitized, any_line_truncated
+
+
+def _extract_logs_parts(raw_logs: Any) -> tuple[list[str], int, bool, list[str], list[str]]:
+    if not isinstance(raw_logs, list):
+        return [], 0, False, [], []
+    total = len(raw_logs)
+    if total <= MAX_LOG_LINES:
+        head_lines, any_line_truncated = _sanitize_log_slice(raw_logs)
+        return list(head_lines), total, any_line_truncated, head_lines, []
+
+    head_n = min(8, max(1, MAX_LOG_LINES // 6))
+    tail_n = max(1, MAX_LOG_LINES - head_n - 1)
+    head_lines, _ = _sanitize_log_slice(raw_logs[:head_n])
+    tail_lines, _ = _sanitize_log_slice(raw_logs[-tail_n:])
+    omitted = total - len(head_lines) - len(tail_lines)
+    marker = f"... [{omitted} log {'line' if omitted == 1 else 'lines'} omitted]"
+    logs = [*head_lines, marker, *tail_lines]
+    return logs, total, True, head_lines, tail_lines
+
+
+def _extract_logs(raw_logs: Any) -> tuple[list[str], int, bool]:
+    logs, total, logs_truncated, _, _ = _extract_logs_parts(raw_logs)
+    return logs, total, logs_truncated
 
 
 def _extract_failing_instruction_index(err: Any) -> int | None:
@@ -787,7 +865,7 @@ def _build_transaction_analysis(
     )
     sol_changes, sol_total, sol_truncated = _extract_sol_balance_changes(meta, account_keys)
     token_changes, token_total, token_truncated = _extract_token_balance_changes(meta, account_keys)
-    logs, logs_total, logs_truncated = _extract_logs(meta.get("logMessages"))
+    logs, logs_total, logs_truncated, head_lines, tail_lines = _extract_logs_parts(meta.get("logMessages"))
 
     truncated = any(
         (
@@ -837,7 +915,7 @@ def _build_transaction_analysis(
         "logs_truncated": logs_truncated,
         "truncated": truncated,
     }
-    return _enforce_output_ceiling(payload)
+    return _enforce_output_ceiling(payload, log_parts=(head_lines, tail_lines))
 
 
 def solana_analyze_transaction(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
@@ -1317,7 +1395,7 @@ def _build_simulation_payload(
 
     raw_units = value.get("unitsConsumed")
     units_consumed = raw_units if _is_int(raw_units) else None
-    logs, logs_total, logs_truncated = _extract_logs(value.get("logs"))
+    logs, logs_total, logs_truncated, head_lines, tail_lines = _extract_logs_parts(value.get("logs"))
     return_data = _extract_return_data(value.get("returnData"))
     inner_instructions, inner_total, inner_truncated = _extract_inner_instructions(
         value.get("innerInstructions"), []
@@ -1351,7 +1429,7 @@ def _build_simulation_payload(
         "logs_truncated": logs_truncated,
         "truncated": truncated,
     }
-    return _enforce_output_ceiling(payload)
+    return _enforce_output_ceiling(payload, log_parts=(head_lines, tail_lines))
 
 
 def solana_simulate_transaction(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
