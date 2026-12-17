@@ -1,0 +1,33 @@
+name: solscope
+label: Solscope
+kind: standalone
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.0.5"
+author: "adityajoshi18vk-art"
+homepage: "https://github.com/adityajoshi18vk-art/SolScan"
+license: MIT
+description: "Read-only Solana RPC health checking, transaction analysis, account inspection, and non-broadcast simulation via HTTPS JSON-RPC."
+
+provides_tools:
+  - solana_check_rpc
+  - solana_analyze_transaction
+  - solana_get_account_info
+  - solana_simulate_transaction
+
+provides_hooks: []
+requires_env: []
+capabilities: []
+
+config_schema:
+  rpc_url:
+    type: secret
+    env: SOLSCOPE_RPC_URL
+    label: "Solana RPC URL"
+    description: "Optional custom Solana HTTPS RPC URL stored in .env (defaults to public devnet)"
+  timeout_seconds:
+    type: float
+    default: 10.0
+    label: "Request timeout (seconds)"
+    description: "Timeout in seconds for Solana JSON-RPC requests"

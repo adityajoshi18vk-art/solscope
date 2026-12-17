@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "solscope"
+version = "0.1.0"
+description = "Read-only Solana debugger plugin for Hermes Agent: RPC health, slot, and latency checks, transaction analysis, account inspection, and non-broadcast simulation"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+
+# Per AGENTS.md (Hermes Catalog Rule 10), every dependency specifies both an
+# oldest compatible floor and an upper bound so resolution stays compatible
+# with Hermes core pins (verified in CI with uv --exclude-newer).
+dependencies = [
+    "httpx>=0.27,<0.29",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0,<9",
+]
+
+[tool.setuptools]
+py-modules = ["__init__", "rpc", "schemas", "tools"]
