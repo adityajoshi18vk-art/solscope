@@ -120,7 +120,6 @@ def test_scrub_urls_redacts_schemes_userinfo_paths_and_queries() -> None:
         "sendRawTransaction",
         "requestAirdrop",
         "getBalance",
-        "getSignaturesForAddress",
         "",
         "notAMethod",
     ],

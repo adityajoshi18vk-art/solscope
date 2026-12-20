@@ -17,6 +17,7 @@ provides_tools:
   - solana_simulate_transaction
   - solana_diagnose_transaction
   - solana_analyze_compute
+  - solana_get_recent_activity
 
 provides_hooks: []
 requires_env: []

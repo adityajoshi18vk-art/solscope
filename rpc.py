@@ -32,6 +32,7 @@ READ_ONLY_RPC_METHODS: frozenset[str] = frozenset(
         "getTransaction",
         "getAccountInfo",
         "simulateTransaction",
+        "getSignaturesForAddress",
     }
 )
 VALID_COMMITMENTS: frozenset[str] = frozenset({"processed", "confirmed", "finalized"})
@@ -802,6 +803,16 @@ class SolanaRpcClient:
             result["slot_error"] = slot_error
         return result
 
+    @staticmethod
+    def _resolve_confirmed_finalized_commitment(commitment: str | None, *, method: str) -> str:
+        if commitment is None:
+            return "confirmed"
+        if isinstance(commitment, str) and commitment in GET_TRANSACTION_COMMITMENTS:
+            return commitment
+        raise ValueError(
+            f"Unsupported commitment {commitment!r} for {method}; expected 'confirmed' or 'finalized'."
+        )
+
     def get_transaction(
         self,
         signature: str,
@@ -810,14 +821,9 @@ class SolanaRpcClient:
     ) -> dict[str, Any]:
         """Fetch a single read-only transaction using jsonParsed encoding."""
         clean_sig = validate_signature(signature)
-        if commitment is None:
-            resolved_commitment = "confirmed"
-        elif isinstance(commitment, str) and commitment in GET_TRANSACTION_COMMITMENTS:
-            resolved_commitment = commitment
-        else:
-            raise ValueError(
-                f"Unsupported commitment {commitment!r} for getTransaction; expected 'confirmed' or 'finalized'."
-            )
+        resolved_commitment = self._resolve_confirmed_finalized_commitment(
+            commitment, method="getTransaction"
+        )
 
         rpc_url, network_label, endpoint_source = resolve_rpc_endpoint(
             secret_getter=self._secret_getter
@@ -907,6 +913,52 @@ class SolanaRpcClient:
             "commitment": resolved_commitment,
             "slot": slot,
             "value": value,
+            "latency_ms": round(latency_ms, 2),
+        }
+
+    def get_signatures_for_address(
+        self,
+        address: str,
+        *,
+        limit: int = 10,
+        commitment: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch recent signature metadata (without full transactions) for an address."""
+        clean_address = validate_pubkey(address)
+        if type(limit) is not int or limit < 1 or limit > 20:
+            raise ValueError("limit must be an integer between 1 and 20.")
+        resolved_commitment = self._resolve_confirmed_finalized_commitment(
+            commitment, method="getSignaturesForAddress"
+        )
+
+        rpc_url, network_label, endpoint_source = resolve_rpc_endpoint(
+            secret_getter=self._secret_getter
+        )
+        params: list[Any] = [
+            clean_address,
+            {
+                "limit": limit,
+                "commitment": resolved_commitment,
+            },
+        ]
+        result, latency_ms = self._call_resolved(
+            rpc_url=rpc_url,
+            network=network_label,
+            method="getSignaturesForAddress",
+            params=params,
+        )
+        if not isinstance(result, list):
+            raise RpcError(
+                "MALFORMED_RPC_RESPONSE",
+                f"Expected array in {network_label} getSignaturesForAddress result.",
+                network=network_label,
+            )
+
+        return {
+            "network": network_label,
+            "endpoint_source": endpoint_source,
+            "commitment": resolved_commitment,
+            "result": result,
             "latency_ms": round(latency_ms, 2),
         }
 

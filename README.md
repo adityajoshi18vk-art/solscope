@@ -241,6 +241,20 @@ Example output:
 }
 ```
 
+### `solana_get_recent_activity`
+
+Queries recent signature metadata for a 32-byte base58 `address` via a single `getSignaturesForAddress` RPC call (`limit` `1..20`, default `10`; `commitment` `'confirmed'` or `'finalized'`). Retrieves signature metadata only: it does not fetch full transactions and does not perform automatic transaction diagnosis. When at least one failed signature is present, the `hint` field names the newest failed signature for optional follow-up with `solana_diagnose_transaction`.
+
+Arguments:
+
+```json
+{
+  "address": "11111111111111111111111111111111",
+  "limit": 10,
+  "commitment": "confirmed"
+}
+```
+
 ## Limitations
 
 - **Strictly read-only.** `solscope` never accepts private keys, keypairs, or seed phrases, never signs transactions, and never broadcasts (`sendTransaction`, `sendRawTransaction`, and `requestAirdrop` are blocked before HTTP I/O).
@@ -253,7 +267,7 @@ Example output:
 
 Per Hermes Agent Plugin Catalog Rule 13:
 
-- **Allowlisted JSON-RPC methods:** `getHealth`, `getSlot`, `getTransaction`, `getAccountInfo`, and `simulateTransaction`. All other methods are rejected locally before network I/O.
+- **Allowlisted JSON-RPC methods:** `getHealth`, `getSlot`, `getTransaction`, `getAccountInfo`, `simulateTransaction`, and `getSignaturesForAddress`. All other methods are rejected locally before network I/O. `solana_get_recent_activity` calls only `getSignaturesForAddress` (signature metadata only; it never fetches full transactions or automatically triggers diagnosis).
 - **Outbound destinations:** JSON-RPC `POST` requests via `httpx` with `follow_redirects=False` go only to `https://api.devnet.solana.com` by default, or to the user-configured HTTPS endpoint in `SOLSCOPE_RPC_URL`.
 - **Secret and URL handling:** `SOLSCOPE_RPC_URL` is retrieved through `agent.secret_scope.get_secret("SOLSCOPE_RPC_URL")` rather than bare `os.environ` or direct `.env` file reads. `http://`, `https://`, `ws://`, and `wss://` URLs and configured endpoint hosts/paths/queries are scrubbed (`[redacted-url]`) from tool outputs, `httpx`/`httpcore` log records, and error messages; only safe cluster labels (`devnet`, `custom`) are returned.
 - **Local boundaries:** Writes nothing inside the plugin directory, never reads `~/.config/solana/id.json`, `.env`, Hermes `auth.json`, browser profiles, or keychains, and never overrides built-in Hermes tools (`override=True` is never used).

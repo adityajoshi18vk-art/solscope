@@ -213,6 +213,47 @@ SOLANA_ANALYZE_COMPUTE: dict[str, Any] = {
     },
 }
 
+SOLANA_GET_RECENT_ACTIVITY: dict[str, Any] = {
+    "name": "solana_get_recent_activity",
+    "description": (
+        "Fetch recent transaction signature metadata for a Solana address in "
+        "read-only mode via a single getSignaturesForAddress RPC call (no full "
+        "transactions are fetched and no automatic diagnosis is performed). "
+        "Returns newest-first signature entries, status counts, sanitized memos, "
+        "and a follow-up hint naming the newest failed signature when present."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "string",
+                "description": (
+                    "Base58-encoded 32-byte Solana public key. Never pass "
+                    "private keys, 64-byte secret keys, keypair arrays, or seed phrases."
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "description": (
+                    "Optional maximum number of signatures to return (integer 1 to 20, "
+                    "defaults to 10)."
+                ),
+            },
+            "commitment": {
+                "type": "string",
+                "enum": ["confirmed", "finalized"],
+                "description": (
+                    "Optional Solana commitment level ('confirmed' or 'finalized'; "
+                    "'processed' is not supported). Defaults to 'confirmed'."
+                ),
+            },
+        },
+        "required": ["address"],
+    },
+}
+
 ALL_SCHEMAS: tuple[dict[str, Any], ...] = (
     SOLANA_CHECK_RPC,
     SOLANA_ANALYZE_TRANSACTION,
@@ -220,6 +261,7 @@ ALL_SCHEMAS: tuple[dict[str, Any], ...] = (
     SOLANA_SIMULATE_TRANSACTION,
     SOLANA_DIAGNOSE_TRANSACTION,
     SOLANA_ANALYZE_COMPUTE,
+    SOLANA_GET_RECENT_ACTIVITY,
 )
 
 __all__ = [
@@ -229,5 +271,6 @@ __all__ = [
     "SOLANA_SIMULATE_TRANSACTION",
     "SOLANA_DIAGNOSE_TRANSACTION",
     "SOLANA_ANALYZE_COMPUTE",
+    "SOLANA_GET_RECENT_ACTIVITY",
     "ALL_SCHEMAS",
 ]

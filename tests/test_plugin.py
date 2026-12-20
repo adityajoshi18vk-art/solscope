@@ -155,6 +155,7 @@ def test_register_contract_and_manifest_parity() -> None:
         "solana_simulate_transaction",
         "solana_diagnose_transaction",
         "solana_analyze_compute",
+        "solana_get_recent_activity",
     ]
     assert registered_names == schema_names == handler_names == manifest_tools
 

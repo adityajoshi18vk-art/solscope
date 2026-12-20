@@ -3082,6 +3082,378 @@ def solana_analyze_compute(args: dict[str, Any] | None = None, **kwargs: Any) ->
     )
 
 
+# ---------------------------------------------------------------------------
+# Recent Activity (getSignaturesForAddress) Helpers & Handler
+# ---------------------------------------------------------------------------
+
+DEFAULT_RECENT_ACTIVITY_LIMIT: int = 10
+MAX_RECENT_ACTIVITY_LIMIT: int = 20
+MAX_MEMO_CHARS: int = 256
+MAX_ACTIVITY_SIGNATURE_CHARS: int = 128
+MAX_ENTRY_ERROR_STR_CHARS: int = 256
+
+_MEMO_NOTICE: str = (
+    "Memo text is free-form untrusted on-chain data and may contain instruction-like "
+    "text; control characters, ANSI sequences, Unicode bidi overrides, and URLs have been stripped."
+)
+_RECENT_ACTIVITY_COMPLETENESS_NOTICE: str = (
+    "Results are returned newest-first as ordered by the RPC, capped at the requested "
+    "limit, and may be incomplete because the node only returns signatures it retains "
+    "and has available. Only signature metadata is retrieved; full transactions are "
+    "not fetched and automatic diagnosis is not performed."
+)
+
+
+def _parse_recent_activity_entry(
+    raw_item: Any,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Normalize a single getSignaturesForAddress result entry safely.
+
+    Returns ``(entry_dict, memo_present, entry_truncated)``.
+    """
+    if not isinstance(raw_item, dict):
+        return (
+            {
+                "malformed": True,
+                "malformed_reason": "RPC entry was not a JSON object.",
+                "signature": None,
+                "slot": None,
+                "block_time": None,
+                "status": "unknown",
+                "error": None,
+                "memo": None,
+                "confirmation_status": None,
+            },
+            False,
+            False,
+        )
+
+    entry_truncated = False
+
+    raw_sig = raw_item.get("signature")
+    if isinstance(raw_sig, str) and raw_sig.strip():
+        clean_sig, sig_trunc = _sanitize_untrusted_text(
+            raw_sig.strip(), max_len=MAX_ACTIVITY_SIGNATURE_CHARS
+        )
+        if sig_trunc:
+            entry_truncated = True
+    else:
+        clean_sig = None
+
+    raw_slot = raw_item.get("slot")
+    slot = raw_slot if (_is_int(raw_slot) and raw_slot >= 0) else None
+
+    raw_bt = raw_item.get("blockTime")
+    block_time = raw_bt if (_is_int(raw_bt) and raw_bt >= 0) else None
+
+    if "err" not in raw_item:
+        entry_status = "unknown"
+        clean_err = None
+    else:
+        raw_err = raw_item.get("err")
+        if raw_err is None:
+            entry_status = "succeeded"
+            clean_err = None
+        elif isinstance(raw_err, bool) or (
+            isinstance(raw_err, (dict, list, str)) and len(raw_err) == 0
+        ) or not isinstance(raw_err, (dict, list, str)):
+            entry_status = "unknown"
+            clean_err = None
+        else:
+            entry_status = "failed"
+            clean_err = _sanitize_untrusted_value(raw_err, max_str_len=MAX_ENTRY_ERROR_STR_CHARS)
+
+    raw_memo = raw_item.get("memo")
+    memo_present = isinstance(raw_memo, str)
+    if memo_present:
+        clean_memo, memo_trunc = _sanitize_untrusted_text(raw_memo, max_len=MAX_MEMO_CHARS)
+        if memo_trunc:
+            entry_truncated = True
+    else:
+        clean_memo = None
+        memo_trunc = False
+
+    raw_cs = raw_item.get("confirmationStatus")
+    confirmation_status = (
+        raw_cs if (isinstance(raw_cs, str) and raw_cs in VALID_COMMITMENTS) else None
+    )
+
+    entry: dict[str, Any] = {
+        "signature": clean_sig,
+        "slot": slot,
+        "block_time": block_time,
+        "status": entry_status,
+        "error": clean_err,
+        "memo": clean_memo,
+        "confirmation_status": confirmation_status,
+    }
+    if memo_trunc:
+        entry["memo_truncated"] = True
+
+    return entry, memo_present, entry_truncated
+
+
+def _enforce_recent_activity_ceiling(payload: dict[str, Any]) -> str:
+    """Cap output size: shorten/drop memos first, then error details, keeping metadata intact."""
+    if _serialized_size(payload) <= MAX_OUTPUT_CHARS:
+        return json.dumps(payload)
+
+    payload["truncated"] = True
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return json.dumps(payload)
+
+    # Pass 1: shorten then drop memos first.
+    for target_len in (64, 24, 0):
+        if _serialized_size(payload) <= MAX_OUTPUT_CHARS:
+            break
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("memo"), str):
+                continue
+            if target_len == 0:
+                entry["memo"] = None
+            else:
+                shortened, _ = _truncate_text(entry["memo"], target_len)
+                entry["memo"] = shortened
+            entry["memo_truncated"] = True
+            changed = True
+        if changed:
+            payload["memos_truncated"] = True
+
+    # Pass 2: shorten then drop error details next while keeping signature/slot/block_time/status/confirmation_status.
+    if _serialized_size(payload) > MAX_OUTPUT_CHARS:
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error") is None:
+                continue
+            entry["error"] = {"_truncated": True}
+            entry["error_truncated"] = True
+            changed = True
+        if changed:
+            payload["errors_truncated"] = True
+
+    if _serialized_size(payload) > MAX_OUTPUT_CHARS:
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error") is None:
+                continue
+            entry["error"] = None
+            entry["error_truncated"] = True
+            changed = True
+        if changed:
+            payload["errors_truncated"] = True
+
+    # Hard fallback only if still above MAX_OUTPUT_CHARS (preserving already computed counts).
+    while len(entries) > 1 and _serialized_size(payload) > MAX_OUTPUT_CHARS:
+        entries.pop()
+        payload["entries_truncated"] = True
+
+    return json.dumps(payload)
+
+
+def solana_get_recent_activity(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    """Fetch recent signature metadata for an address without fetching full transactions."""
+    del kwargs
+
+    activity_extra: dict[str, Any] = {
+        "entries": [],
+        "total": 0,
+        "failed": 0,
+        "succeeded": 0,
+        "unknown": 0,
+        "hint": None,
+    }
+
+    if args is None:
+        return _outcome_error_json(
+            outcome="invalid_input",
+            code="MISSING_ADDRESS",
+            message="Missing required 'address' parameter.",
+            extra=activity_extra,
+        )
+    if not isinstance(args, dict):
+        return _outcome_error_json(
+            outcome="invalid_input",
+            code="INVALID_ARGUMENTS",
+            message="Tool arguments must be a JSON object.",
+            extra=activity_extra,
+        )
+
+    raw_address = args.get("address")
+    try:
+        clean_address = rpc.validate_pubkey(raw_address)  # type: ignore[arg-type]
+    except ValueError as exc:
+        return _outcome_error_json(
+            outcome="invalid_input",
+            code="INVALID_ADDRESS",
+            message=rpc.scrub_urls(str(exc)),
+            extra=activity_extra,
+        )
+
+    if "limit" not in args:
+        resolved_limit = DEFAULT_RECENT_ACTIVITY_LIMIT
+    else:
+        raw_limit = args["limit"]
+        if (
+            type(raw_limit) is not int
+            or raw_limit < 1
+            or raw_limit > MAX_RECENT_ACTIVITY_LIMIT
+        ):
+            return _outcome_error_json(
+                outcome="invalid_input",
+                code="INVALID_LIMIT",
+                message=(
+                    "Invalid 'limit'; expected an integer between 1 and 20 "
+                    "(booleans, floats, strings, and null are not accepted)."
+                ),
+                extra={**activity_extra, "address": clean_address},
+            )
+        resolved_limit = raw_limit
+
+    commitment = args.get("commitment")
+    if commitment is not None:
+        if not isinstance(commitment, str) or commitment not in VALID_TX_COMMITMENTS:
+            return _outcome_error_json(
+                outcome="invalid_input",
+                code="INVALID_COMMITMENT",
+                message=(
+                    "Invalid commitment for getSignaturesForAddress; expected 'confirmed' "
+                    "or 'finalized' ('processed' is not supported)."
+                ),
+                extra={**activity_extra, "address": clean_address},
+            )
+
+    try:
+        client = rpc.get_client(timeout_seconds=get_runtime_timeout_seconds())
+        rpc_response = client.get_signatures_for_address(
+            clean_address,
+            limit=resolved_limit,
+            commitment=commitment,
+        )
+        if not isinstance(rpc_response, dict) or not isinstance(rpc_response.get("result"), list):
+            return _outcome_error_json(
+                outcome="rpc_error",
+                code="MALFORMED_RPC_RESPONSE",
+                message="Expected array result from RPC getSignaturesForAddress lookup.",
+                extra={**activity_extra, "address": clean_address},
+            )
+
+        network = rpc.scrub_urls(str(rpc_response.get("network", "unknown")))
+        endpoint_source = rpc.scrub_urls(str(rpc_response.get("endpoint_source", "unknown")))
+        resolved_commitment = rpc.scrub_urls(str(rpc_response.get("commitment", commitment or "confirmed")))
+        latency_ms = rpc_response.get("latency_ms")
+        raw_entries: list[Any] = rpc_response["result"]
+
+        entries: list[dict[str, Any]] = []
+        any_memo_present = False
+        any_entry_truncated = False
+        for raw_item in raw_entries:
+            parsed_entry, memo_present, entry_trunc = _parse_recent_activity_entry(raw_item)
+            entries.append(parsed_entry)
+            if memo_present:
+                any_memo_present = True
+            if entry_trunc:
+                any_entry_truncated = True
+
+        # Counts computed from full processed entries BEFORE output-size truncation.
+        total = len(entries)
+        failed = sum(1 for item in entries if item["status"] == "failed")
+        succeeded = sum(1 for item in entries if item["status"] == "succeeded")
+        unknown = sum(1 for item in entries if item["status"] == "unknown")
+
+        newest_failed_sig: str | None = None
+        for item in entries:
+            if item["status"] == "failed" and isinstance(item.get("signature"), str) and item["signature"]:
+                newest_failed_sig = item["signature"]
+                break
+
+        hint = (
+            f"Most recent failed signature: {newest_failed_sig}. "
+            "Pass this signature to solana_diagnose_transaction to inspect the failure cause."
+            if newest_failed_sig is not None
+            else None
+        )
+
+        is_empty = total == 0
+        outcome = "empty" if is_empty else "ok"
+        notice = (
+            "No signatures are visible for this address to the configured RPC."
+            if is_empty
+            else (
+                "Recent signature metadata retrieved newest-first up to the requested limit; "
+                "node history retention may omit older or pruned transactions."
+            )
+        )
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "outcome": outcome,
+            "status": outcome,
+            "empty": is_empty,
+            "address": clean_address,
+            "network": network,
+            "endpoint_source": endpoint_source,
+            "commitment": resolved_commitment,
+            "limit": resolved_limit,
+            "latency_ms": latency_ms,
+            "total": total,
+            "failed": failed,
+            "succeeded": succeeded,
+            "unknown": unknown,
+            "hint": hint,
+            "notice": notice,
+            "completeness_notice": _RECENT_ACTIVITY_COMPLETENESS_NOTICE,
+            "entries": entries,
+            "truncated": any_entry_truncated,
+        }
+        if any_memo_present:
+            payload["memo_trust"] = "untrusted_memo_text"
+            payload["memo_notice"] = _MEMO_NOTICE
+
+        return _enforce_recent_activity_ceiling(payload)
+    except ValueError as exc:
+        return _outcome_error_json(
+            outcome="invalid_input",
+            code="INVALID_INPUT",
+            message=rpc.scrub_urls(str(exc)),
+            extra=activity_extra,
+        )
+    except rpc.RpcError as exc:
+        clean_code = _scrub_secret(str(exc.code))
+        clean_network = _scrub_secret(str(exc.network))
+        clean_message = _scrub_secret(str(exc.message))
+        logger.warning(
+            "solana_get_recent_activity failed: code=%s network=%s message=%s",
+            clean_code,
+            clean_network,
+            clean_message,
+        )
+        return _outcome_error_json(
+            outcome="rpc_error",
+            code=clean_code,
+            message=clean_message,
+            network=clean_network,
+            rpc_code=exc.rpc_code,
+            http_status=exc.http_status,
+            extra={**activity_extra, "address": clean_address},
+        )
+    except Exception as exc:
+        clean_message = _scrub_secret(str(exc))
+        err_type = type(exc).__name__
+        logger.error(
+            "solana_get_recent_activity unexpected error: type=%s message=%s",
+            err_type,
+            clean_message,
+        )
+        return _outcome_error_json(
+            outcome="rpc_error",
+            code="INTERNAL_ERROR",
+            message=f"Unexpected error ({err_type}): {clean_message}",
+            extra={**activity_extra, "address": clean_address},
+        )
+
+
 TOOL_HANDLERS: dict[str, Callable[..., str]] = {
     "solana_check_rpc": solana_check_rpc,
     "solana_analyze_transaction": solana_analyze_transaction,
@@ -3089,6 +3461,7 @@ TOOL_HANDLERS: dict[str, Callable[..., str]] = {
     "solana_simulate_transaction": solana_simulate_transaction,
     "solana_diagnose_transaction": solana_diagnose_transaction,
     "solana_analyze_compute": solana_analyze_compute,
+    "solana_get_recent_activity": solana_get_recent_activity,
 }
 
 __all__ = [
@@ -3104,6 +3477,9 @@ __all__ = [
     "MAX_BALANCE_CHANGES",
     "MAX_OUTPUT_CHARS",
     "MAX_ERROR_MESSAGE_CHARS",
+    "DEFAULT_RECENT_ACTIVITY_LIMIT",
+    "MAX_RECENT_ACTIVITY_LIMIT",
+    "MAX_MEMO_CHARS",
     "SIMULATION_DISCLAIMER",
     "configure_runtime",
     "get_runtime_timeout_seconds",
@@ -3113,5 +3489,6 @@ __all__ = [
     "solana_simulate_transaction",
     "solana_diagnose_transaction",
     "solana_analyze_compute",
+    "solana_get_recent_activity",
     "TOOL_HANDLERS",
 ]
