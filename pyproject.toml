@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solscope"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only Solana debugger plugin for Hermes Agent: RPC health, slot, and latency checks, transaction analysis, account inspection, and non-broadcast simulation"
 readme = "README.md"
 license = { text = "MIT" }
