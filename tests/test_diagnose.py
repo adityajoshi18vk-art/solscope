@@ -202,6 +202,7 @@ def test_diagnose_succeeded_transaction(mock_tx_rpc: Callable[..., httpx.MockTra
     assert res["diagnosis_status"] == "succeeded"
     assert res["insufficient_evidence"] is False
     assert res["decoded"] is None
+    assert res["failure_confirmed"] is False
     assert res["findings"] == []
 
 
@@ -228,6 +229,7 @@ def test_diagnose_verified_system_program_error(mock_tx_rpc: Callable[..., httpx
     assert res["outcome"] == "failed_on_chain"
     assert res["diagnosis_status"] == "recognized_error"
     assert res["decoded"] is True
+    assert res["failure_confirmed"] is True
     assert res["program_id"] == errors.SYSTEM_PROGRAM_ID
     assert res["instruction_index"] == 0
     assert res["inner_instruction"] is None
@@ -257,6 +259,7 @@ def test_diagnose_verified_spl_token_error(mock_tx_rpc: Callable[..., httpx.Mock
     res = json.loads(tools.solana_diagnose_transaction({"signature": VALID_SIG}))
     assert res["diagnosis_status"] == "recognized_error"
     assert res["decoded"] is True
+    assert res["failure_confirmed"] is True
     assert res["program_id"] == errors.SPL_TOKEN_PROGRAM_ID
     assert res["error_name"] == "InsufficientFunds"
     assert "Insufficient funds" in res["diagnosis"]
@@ -283,6 +286,10 @@ def test_diagnose_token_2022_never_reuses_spl_token_mappings(
     assert res["outcome"] == "failed_on_chain"
     assert res["diagnosis_status"] == "unknown_error"
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "low"
+    assert res["findings"][0]["confidence"] == "low"
+    assert res["findings"][0]["failure_confirmed"] is True
     assert res["program_id"] == errors.TOKEN_2022_PROGRAM_ID
     assert res["error_code"] == "Custom: 1"
     assert res["evidence_log_line"] == log_fail
@@ -307,6 +314,8 @@ def test_diagnose_verified_associated_token_program_error(
     res = json.loads(tools.solana_diagnose_transaction({"signature": VALID_SIG}))
     assert res["diagnosis_status"] == "recognized_error"
     assert res["decoded"] is True
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "high"
     assert res["program_id"] == errors.ASSOCIATED_TOKEN_PROGRAM_ID
     assert res["error_name"] == "InvalidOwner"
     assert res["source_url"] == errors.ASSOCIATED_TOKEN_SOURCE_URL
@@ -350,6 +359,9 @@ def test_diagnose_verified_anchor_framework_error_with_explicit_log(
     assert res["evidence_log_line"] == anchor_line
     assert res["source_url"] == errors.ANCHOR_SOURCE_URL
     assert res["confidence"] == "high"
+    assert res["failure_confirmed"] is True
+    assert res["findings"][0]["confidence"] == "high"
+    assert res["findings"][0]["failure_confirmed"] is True
 
 
 def test_diagnose_bare_custom_code_in_anchor_range_is_not_guessed_as_anchor(
@@ -371,6 +383,8 @@ def test_diagnose_bare_custom_code_in_anchor_range_is_not_guessed_as_anchor(
     assert res["outcome"] == "failed_on_chain"
     assert res["diagnosis_status"] == "unknown_error"
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "low"
     assert res["error_code"] == "Custom: 2006"
     assert res["evidence_log_line"] == fail_line
     assert "ConstraintSeeds" not in json.dumps(res)
@@ -397,6 +411,8 @@ def test_diagnose_user_custom_anchor_error_6000_remains_undecoded(
     res = json.loads(tools.solana_diagnose_transaction({"signature": VALID_SIG}))
     assert res["diagnosis_status"] == "unknown_error"
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "low"
     assert res["evidence_log_line"] == anchor_line
 
 
@@ -429,12 +445,16 @@ def test_diagnose_real_devnet_regression_fixture(mock_tx_rpc: Callable[..., http
     assert res["outcome"] == "failed_on_chain"
     assert res["diagnosis_status"] == "unknown_error"
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "low"
     assert res["program_id"] == DEVNET_PROG
     assert res["instruction_index"] == 3
     assert res["inner_instruction"] is None
     assert res["error_code"] == "Custom: 21"
     assert res["evidence_log_line"] == exact_log
     assert res["findings"][0]["decoded"] is False
+    assert res["findings"][0]["failure_confirmed"] is True
+    assert res["findings"][0]["confidence"] == "low"
     assert res["findings"][0]["program_id"] == DEVNET_PROG
     assert res["findings"][0]["instruction_index"] == 3
     assert res["findings"][0]["evidence_log_line"] == exact_log
@@ -457,6 +477,8 @@ def test_diagnose_unknown_error_code_on_known_program_stays_undecoded(
     res = json.loads(tools.solana_diagnose_transaction({"signature": VALID_SIG}))
     assert res["diagnosis_status"] == "unknown_error"
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is True
+    assert res["confidence"] == "low"
     assert res["program_id"] == errors.SYSTEM_PROGRAM_ID
     assert res["error_code"] == "Custom: 999"
     assert res["evidence_log_line"] == log_fail
@@ -479,6 +501,7 @@ def test_diagnose_missing_logs_produces_inconclusive_diagnosis(
     assert res["diagnosis_status"] == "inconclusive"
     assert res["insufficient_evidence"] is True
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is False
     assert res["evidence_log_line"] is None
     assert res["confidence"] == "low"
     assert "missing" in res["diagnosis"].lower()
@@ -506,6 +529,7 @@ def test_diagnose_validator_log_truncated_produces_inconclusive_diagnosis(
     assert res["diagnosis_status"] == "inconclusive"
     assert res["insufficient_evidence"] is True
     assert res["decoded"] is False
+    assert res["failure_confirmed"] is False
     assert res["confidence"] == "low"
     assert "truncated" in res["diagnosis"].lower()
 
@@ -519,6 +543,7 @@ def test_diagnose_not_found_transaction(mock_tx_rpc: Callable[..., httpx.MockTra
     assert res["outcome"] == "not_found"
     assert res["diagnosis_status"] == "not_found"
     assert res["decoded"] is None
+    assert res["failure_confirmed"] is False
     assert res["findings"] == []
 
 

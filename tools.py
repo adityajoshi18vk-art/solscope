@@ -1944,7 +1944,8 @@ def _finalize_diagnosis(
     instruction_index: int | None = None,
     inner_instruction: dict[str, Any] | None = None,
     evidence_log_line: str | None = None,
-    confidence: str = "low",
+    confidence: str | None = "low",
+    failure_confirmed: bool = False,
     registry_entry: errors.RegistryEntry | None = None,
     include_finding: bool = True,
 ) -> str:
@@ -1954,10 +1955,17 @@ def _finalize_diagnosis(
     if status is not None:
         base_payload["status"] = status
 
+    effective_confidence = confidence
+    if decoded is False:
+        effective_confidence = "low"
+    elif include_finding and decoded is True and not evidence_log_line:
+        effective_confidence = "medium"
+
     prog_label = rpc.KNOWN_PROGRAMS.get(program_id) if program_id else None
     update_fields: dict[str, Any] = {
         "diagnosis_status": diagnosis_status,
         "insufficient_evidence": insufficient_evidence,
+        "failure_confirmed": failure_confirmed,
         "diagnosis": diagnosis,
         "decoded": decoded,
         "program_id": program_id,
@@ -1966,7 +1974,7 @@ def _finalize_diagnosis(
         "instruction_index": instruction_index,
         "inner_instruction": inner_instruction,
         "evidence_log_line": evidence_log_line,
-        "confidence": confidence,
+        "confidence": effective_confidence,
     }
     if not include_finding:
         update_fields["findings"] = []
@@ -1978,8 +1986,9 @@ def _finalize_diagnosis(
             "program_id": program_id,
             "error_code": error_code,
             "decoded": bool(decoded),
+            "failure_confirmed": failure_confirmed,
             "evidence_log_line": evidence_log_line,
-            "confidence": confidence,
+            "confidence": effective_confidence,
         }
         if registry_entry is not None:
             finding_obj["error_name"] = registry_entry.name
@@ -2077,7 +2086,7 @@ def _build_diagnosis_payload(
             insufficient_evidence=False,
             diagnosis="Transaction succeeded on-chain with no execution error.",
             decoded=None,
-            confidence="high",
+            confidence=None,
             include_finding=False,
         )
 
@@ -2250,6 +2259,7 @@ def _build_diagnosis_payload(
                 inner_instruction=inner_instruction,
                 evidence_log_line=anchor_log_line,
                 confidence="high",
+                failure_confirmed=True,
                 registry_entry=anchor_entry,
             )
         return _finalize_diagnosis(
@@ -2267,7 +2277,8 @@ def _build_diagnosis_payload(
             instruction_index=resolved_top_idx,
             inner_instruction=inner_instruction,
             evidence_log_line=anchor_log_line,
-            confidence="high",
+            confidence="low",
+            failure_confirmed=True,
         )
 
     # 2. Program-identity-gated lookup (System, SPL Token, Associated Token Account ONLY)
@@ -2293,6 +2304,7 @@ def _build_diagnosis_payload(
                 inner_instruction=inner_instruction,
                 evidence_log_line=evidence_fail_line,
                 confidence="high",
+                failure_confirmed=True,
                 registry_entry=reg_entry,
             )
 
@@ -2315,7 +2327,8 @@ def _build_diagnosis_payload(
         instruction_index=resolved_top_idx,
         inner_instruction=inner_instruction,
         evidence_log_line=evidence_fail_line,
-        confidence="high",
+        confidence="low",
+        failure_confirmed=True,
     )
 
 
@@ -2327,6 +2340,7 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
         "found": None,
         "diagnosis_status": "invalid_input",
         "insufficient_evidence": True,
+        "failure_confirmed": False,
         "decoded": None,
         "program_id": None,
         "error_code": None,
@@ -2368,6 +2382,7 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
                 "status": "not_found",
                 "diagnosis_status": "not_found",
                 "insufficient_evidence": False,
+                "failure_confirmed": False,
                 "found": False,
                 "signature": fetched["signature"],
                 "network": fetched["network"],
@@ -2383,7 +2398,7 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
                 "instruction_index": None,
                 "inner_instruction": None,
                 "evidence_log_line": None,
-                "confidence": "high",
+                "confidence": None,
                 "findings": [],
                 "instruction_indexing_convention": _INSTRUCTION_INDEXING_CONVENTION,
             }
