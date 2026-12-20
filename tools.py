@@ -2414,12 +2414,649 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
     )
 
 
+# ---------------------------------------------------------------------------
+# ComputeBudget Instruction Decoding & Fee Cross-Check
+#
+# Verified against official Solana SDK & Agave validator source code:
+# - Instruction enum and Borsh LE byte layouts:
+#   https://github.com/anza-xyz/solana-sdk/blob/c64de3982894f2f52d21ce84d89b7eae54fb2424/compute-budget-interface/src/lib.rs
+#   (commit c64de3982894f2f52d21ce84d89b7eae54fb2424, L27-L90):
+#     0: Unused (deprecated RequestUnits; left undecoded)
+#     1: RequestHeapFrame(u32) -> 5 bytes total (u8 tag + u32 LE)
+#     2: SetComputeUnitLimit(u32) -> 5 bytes total (u8 tag + u32 LE)
+#     3: SetComputeUnitPrice(u64) -> 9 bytes total (u8 tag + u64 LE micro-lamports)
+#     4: SetLoadedAccountsDataSizeLimit(u32) -> 5 bytes total (u8 tag + u32 LE)
+# - Duplicate ComputeBudget rejection & default compute_unit_price = 0:
+#   https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/compute-budget-instruction/src/compute_budget_instruction_details.rs
+#   (commit a2d903634284021235b00e57da3e26633c6046ad, L127-L132, L157-L180)
+# - Priority fee rounding formula ceil(limit * price / 1_000_000):
+#   https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/compute-budget/src/compute_budget_limits.rs
+#   (commit a2d903634284021235b00e57da3e26633c6046ad, L30, L54-L67)
+# - Precompile signature fee program IDs:
+#   https://github.com/anza-xyz/solana-sdk/blob/c64de3982894f2f52d21ce84d89b7eae54fb2424/sdk-ids/src/lib.rs
+#   and https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/fee/src/lib.rs
+# ---------------------------------------------------------------------------
+
+COMPUTE_BUDGET_PROGRAM_ID: str = "ComputeBudget111111111111111111111111111111"
+_PRECOMPILE_SIG_PROGRAM_IDS: frozenset[str] = frozenset(
+    {
+        "Ed25519SigVerify111111111111111111111111111",
+        "KeccakSecp256k11111111111111111111111111111",
+        "Secp256r1SigVerify1111111111111111111111111",
+    }
+)
+_COMPUTE_BUDGET_PRICE_DEFAULT_SOURCE: str = (
+    "https://github.com/anza-xyz/agave/blob/"
+    "a2d903634284021235b00e57da3e26633c6046ad/"
+    "compute-budget-instruction/src/compute_budget_instruction_details.rs#L127-L132"
+)
+_COMPUTE_BUDGET_DUPLICATE_SOURCE: str = (
+    "https://github.com/anza-xyz/agave/blob/"
+    "a2d903634284021235b00e57da3e26633c6046ad/"
+    "compute-budget-instruction/src/compute_budget_instruction_details.rs#L157-L180"
+)
+
+_COMPUTE_BUDGET_VARIANTS: dict[int, tuple[str, int, str, str]] = {
+    1: ("RequestHeapFrame", 5, "bytes", "heap_bytes"),
+    2: ("SetComputeUnitLimit", 5, "compute_units", "compute_units"),
+    3: ("SetComputeUnitPrice", 9, "micro_lamports_per_cu", "micro_lamports"),
+    4: ("SetLoadedAccountsDataSizeLimit", 5, "bytes", "loaded_accounts_data_size_bytes"),
+}
+
+_CONSUMED_UNITS_RE = re.compile(
+    r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) consumed (\d+) of (\d+) compute units$"
+)
+_CU_EXHAUSTED_RE = re.compile(
+    r"(exceeded CUs meter|ComputationalBudgetExceeded|computational budget exceeded)",
+    re.IGNORECASE,
+)
+
+
+def _decode_compute_budget_instruction(idx: int, instr: Any) -> dict[str, Any]:
+    """Decode one ComputeBudget instruction using verified Borsh little-endian layouts."""
+    raw_data = instr.get("data") if isinstance(instr, dict) else None
+    clean_raw_data = (
+        _sanitize_untrusted_text(raw_data, max_len=MAX_UNPARSED_DATA_CHARS)[0]
+        if isinstance(raw_data, str)
+        else None
+    )
+
+    if not isinstance(raw_data, str):
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": None,
+            "variant": None,
+            "decoded": False,
+            "deprecated": False,
+            "value": None,
+            "raw_data": clean_raw_data,
+            "reason": "Missing or non-string base58 instruction data.",
+        }
+
+    try:
+        raw_bytes = rpc.decode_base58(raw_data, label="Instruction data")
+    except ValueError as exc:
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": None,
+            "variant": None,
+            "decoded": False,
+            "deprecated": False,
+            "value": None,
+            "raw_data": clean_raw_data,
+            "reason": f"Invalid base58 instruction data ({rpc.scrub_urls(str(exc))}).",
+        }
+
+    if len(raw_bytes) == 0:
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": None,
+            "variant": None,
+            "decoded": False,
+            "deprecated": False,
+            "value": None,
+            "raw_data": clean_raw_data,
+            "reason": "Empty ComputeBudget instruction data (expected at least 1 discriminator byte).",
+        }
+
+    tag = raw_bytes[0]
+    if tag == 0:
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": 0,
+            "variant": "RequestUnits",
+            "decoded": False,
+            "deprecated": True,
+            "value": None,
+            "actual_bytes": len(raw_bytes),
+            "raw_data": clean_raw_data,
+            "reason": (
+                "Discriminator 0 (deprecated RequestUnits / Unused) is deprecated in "
+                "ComputeBudgetInstruction and intentionally left undecoded."
+            ),
+        }
+
+    spec = _COMPUTE_BUDGET_VARIANTS.get(tag)
+    if spec is None:
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": tag,
+            "variant": None,
+            "decoded": False,
+            "deprecated": False,
+            "value": None,
+            "actual_bytes": len(raw_bytes),
+            "raw_data": clean_raw_data,
+            "reason": f"Unknown ComputeBudget instruction discriminator: {tag}.",
+        }
+
+    variant_name, expected_len, unit, field_label = spec
+    if len(raw_bytes) != expected_len:
+        return {
+            "instruction_index": idx,
+            "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+            "discriminator": tag,
+            "variant": variant_name,
+            "decoded": False,
+            "deprecated": False,
+            "value": None,
+            "expected_bytes": expected_len,
+            "actual_bytes": len(raw_bytes),
+            "raw_data": clean_raw_data,
+            "reason": (
+                f"Invalid data length for {variant_name} (discriminator {tag}): "
+                f"expected {expected_len} bytes, got {len(raw_bytes)}."
+            ),
+        }
+
+    decoded_val = int.from_bytes(raw_bytes[1:expected_len], "little")
+    return {
+        "instruction_index": idx,
+        "program_id": COMPUTE_BUDGET_PROGRAM_ID,
+        "discriminator": tag,
+        "variant": variant_name,
+        "decoded": True,
+        "deprecated": False,
+        "value": decoded_val,
+        "unit": unit,
+        "field": field_label,
+        "raw_data": clean_raw_data,
+    }
+
+
+def _summarize_duplicate_variant(
+    occurrences: list[dict[str, Any]],
+    *,
+    variant_name: str,
+) -> dict[str, Any]:
+    count = len(occurrences)
+    is_dup = count > 1
+    status = "ambiguous" if is_dup else ("single" if count == 1 else "none")
+    return {
+        "variant": variant_name,
+        "count": count,
+        "is_duplicate": is_dup,
+        "effective_value_determinable": count == 1,
+        "effective_value_status": status,
+        "occurrences": occurrences,
+        "runtime_behavior": (
+            "Agave rejects transactions containing duplicate ComputeBudget instructions "
+            "of the same kind with TransactionError::DuplicateInstruction; effective value "
+            "cannot be determined without choosing arbitrarily."
+            if is_dup
+            else None
+        ),
+        "runtime_source_url": _COMPUTE_BUDGET_DUPLICATE_SOURCE if is_dup else None,
+    }
+
+
+def _inspect_compute_logs(
+    raw_logs: Any,
+    raw_err: Any,
+    *,
+    max_scan_lines: int = _MAX_DIAGNOSIS_SCAN_LOGS,
+) -> tuple[list[dict[str, Any]], int, bool, list[str]]:
+    """Extract consumed-CU log observations and explicit CU-exhaustion evidence."""
+    observations: list[dict[str, Any]] = []
+    total_observations = 0
+    exhausted_evidence: list[str] = []
+
+    if isinstance(raw_logs, list):
+        for raw_line in raw_logs[:max_scan_lines]:
+            line_text = raw_line if isinstance(raw_line, str) else str(raw_line)
+            clean_line = _scrub_secret(_sanitize_untrusted_text(line_text, max_len=MAX_LOG_LINE_CHARS)[0])
+            consumed_match = _CONSUMED_UNITS_RE.match(clean_line)
+            if consumed_match is not None:
+                total_observations += 1
+                if len(observations) < MAX_INSTRUCTIONS:
+                    observations.append(
+                        {
+                            "program_id": consumed_match.group(1),
+                            "consumed_units": int(consumed_match.group(2)),
+                            "remaining_budget_units": int(consumed_match.group(3)),
+                            "log_line": clean_line,
+                        }
+                    )
+            if _CU_EXHAUSTED_RE.search(clean_line) is not None and len(exhausted_evidence) < 8:
+                exhausted_evidence.append(clean_line)
+
+    if raw_err is not None:
+        err_text = json.dumps(raw_err, ensure_ascii=True, default=str)
+        if "ComputationalBudgetExceeded" in err_text and "meta.err: ComputationalBudgetExceeded" not in exhausted_evidence:
+            exhausted_evidence.append("meta.err: ComputationalBudgetExceeded")
+
+    return observations, total_observations, bool(exhausted_evidence), exhausted_evidence
+
+
+def _build_fee_cross_check(
+    *,
+    actual_fee: int | None,
+    signature_count: int | None,
+    priority_fee_lamports: int | None,
+    price_occurrences: list[dict[str, Any]],
+    limit_occurrences: list[dict[str, Any]],
+    has_undecoded_cb: bool,
+    has_precompile: bool,
+    precompile_programs: list[str],
+) -> dict[str, Any]:
+    base_caveats = [
+        "Signature fees can also include signatures verified by ed25519, secp256k1, and secp256r1 precompile programs.",
+        "The cluster per-signature lamport rate (assumed 5000 lamports here) can change across epochs or clusters.",
+    ]
+
+    if has_precompile:
+        return {
+            "status": "cannot_verify",
+            "expected_fee_lamports": None,
+            "actual_fee_lamports": actual_fee,
+            "signature_count": signature_count,
+            "priority_fee_lamports_used": None,
+            "reason": (
+                "Transaction contains signature verification precompile instruction(s) "
+                f"({', '.join(precompile_programs)}), which add signature fees not inferred "
+                "from transaction.signatures alone."
+            ),
+            "caveats": base_caveats,
+        }
+
+    if actual_fee is None:
+        return {
+            "status": "cannot_verify",
+            "expected_fee_lamports": None,
+            "actual_fee_lamports": None,
+            "signature_count": signature_count,
+            "priority_fee_lamports_used": None,
+            "reason": "Missing or invalid meta.fee; cannot verify fee.",
+            "caveats": base_caveats,
+        }
+
+    if signature_count is None:
+        return {
+            "status": "cannot_verify",
+            "expected_fee_lamports": None,
+            "actual_fee_lamports": actual_fee,
+            "signature_count": None,
+            "priority_fee_lamports_used": None,
+            "reason": "Missing transaction signature count; cannot calculate base signature fee.",
+            "caveats": base_caveats,
+        }
+
+    priority_source: str
+    used_priority_fee: int | None = None
+    if priority_fee_lamports is not None:
+        used_priority_fee = priority_fee_lamports
+        priority_source = "explicit_limit_and_price"
+    elif len(price_occurrences) == 0 and not has_undecoded_cb:
+        # Verified in Agave: absent SetComputeUnitPrice defaults compute_unit_price to 0 micro-lamports.
+        used_priority_fee = 0
+        priority_source = "default_zero_price_no_instruction"
+    else:
+        if len(limit_occurrences) > 1 or len(price_occurrences) > 1:
+            reason = (
+                "Duplicate ComputeBudget instructions make requested compute limit or price ambiguous."
+            )
+        elif has_undecoded_cb:
+            reason = (
+                "Transaction contains undecoded or deprecated ComputeBudget instructions; "
+                "cannot assume priority fee."
+            )
+        else:
+            reason = (
+                "SetComputeUnitPrice is present without an explicit SetComputeUnitLimit; "
+                "default transaction compute limit depends on instruction types and active cluster features."
+            )
+        return {
+            "status": "cannot_verify",
+            "expected_fee_lamports": None,
+            "actual_fee_lamports": actual_fee,
+            "signature_count": signature_count,
+            "priority_fee_lamports_used": None,
+            "reason": reason,
+            "caveats": base_caveats,
+        }
+
+    expected_fee = 5000 * signature_count + used_priority_fee
+    if actual_fee == expected_fee:
+        res: dict[str, Any] = {
+            "status": "consistent",
+            "expected_fee_lamports": expected_fee,
+            "actual_fee_lamports": actual_fee,
+            "difference_lamports": 0,
+            "signature_count": signature_count,
+            "signature_fee_lamports": 5000 * signature_count,
+            "priority_fee_lamports_used": used_priority_fee,
+            "priority_fee_source": priority_source,
+            "reason": "Observed meta.fee matches 5000 * signature_count + priority_fee_lamports.",
+            "caveats": base_caveats,
+        }
+        if priority_source == "default_zero_price_no_instruction":
+            res["default_price_source_url"] = _COMPUTE_BUDGET_PRICE_DEFAULT_SOURCE
+        return res
+
+    res = {
+        "status": "mismatch (unexplained)",
+        "expected_fee_lamports": expected_fee,
+        "actual_fee_lamports": actual_fee,
+        "difference_lamports": actual_fee - expected_fee,
+        "signature_count": signature_count,
+        "signature_fee_lamports": 5000 * signature_count,
+        "priority_fee_lamports_used": used_priority_fee,
+        "priority_fee_source": priority_source,
+        "reason": (
+            f"Observed meta.fee ({actual_fee}) differs from expected "
+            f"5000 * {signature_count} + {used_priority_fee} = {expected_fee} lamports; "
+            "this may result from precompile signature fees or a changed per-signature lamport rate."
+        ),
+        "caveats": base_caveats,
+    }
+    if priority_source == "default_zero_price_no_instruction":
+        res["default_price_source_url"] = _COMPUTE_BUDGET_PRICE_DEFAULT_SOURCE
+    return res
+
+
+def _build_compute_analysis_payload(
+    *,
+    tx_raw: dict[str, Any],
+    signature: str,
+    network: str,
+    endpoint_source: str,
+    commitment: str,
+    latency_ms: Any,
+) -> str:
+    raw_meta = tx_raw.get("meta")
+    tx_obj = tx_raw.get("transaction") if isinstance(tx_raw.get("transaction"), dict) else {}
+    message = tx_obj.get("message") if isinstance(tx_obj.get("message"), dict) else {}
+    raw_instructions = message.get("instructions")
+
+    if not isinstance(raw_meta, dict):
+        meta: dict[str, Any] = {}
+        outcome = "unknown"
+        status = "unknown"
+        raw_err = None
+        clean_err = None
+    else:
+        meta = raw_meta
+        if "err" in meta:
+            raw_err = meta.get("err")
+        elif isinstance(meta.get("status"), dict) and "Err" in meta["status"]:
+            raw_err = meta["status"]["Err"]
+        else:
+            raw_err = None
+
+        if raw_err is None:
+            outcome = "succeeded"
+            status = "succeeded"
+            clean_err = None
+        else:
+            outcome = "failed_on_chain"
+            status = "failed"
+            clean_err = _sanitize_untrusted_value(raw_err, max_str_len=512)
+
+    account_keys = _extract_account_keys(message, meta)
+
+    cb_instructions: list[dict[str, Any]] = []
+    limit_occurrences: list[dict[str, Any]] = []
+    price_occurrences: list[dict[str, Any]] = []
+    heap_occurrences: list[dict[str, Any]] = []
+    loaded_size_occurrences: list[dict[str, Any]] = []
+    has_undecoded_cb = False
+    precompile_programs: list[str] = []
+
+    if isinstance(raw_instructions, list):
+        for idx, instr in enumerate(raw_instructions):
+            pid = _resolve_raw_instruction_program_id(raw_instructions, idx, account_keys)
+            if pid in _PRECOMPILE_SIG_PROGRAM_IDS and pid not in precompile_programs:
+                precompile_programs.append(pid)
+            if pid != COMPUTE_BUDGET_PROGRAM_ID:
+                continue
+
+            decoded_instr = _decode_compute_budget_instruction(idx, instr)
+            cb_instructions.append(decoded_instr)
+
+            if not decoded_instr.get("decoded"):
+                has_undecoded_cb = True
+                continue
+
+            occ = {"instruction_index": idx, "value": decoded_instr["value"]}
+            tag = decoded_instr.get("discriminator")
+            if tag == 1:
+                heap_occurrences.append(occ)
+            elif tag == 2:
+                limit_occurrences.append(occ)
+            elif tag == 3:
+                price_occurrences.append(occ)
+            elif tag == 4:
+                loaded_size_occurrences.append(occ)
+
+    if len(limit_occurrences) == 1:
+        requested_limit: int | None = limit_occurrences[0]["value"]
+        limit_note = "explicitly set via SetComputeUnitLimit"
+    elif len(limit_occurrences) > 1:
+        requested_limit = None
+        limit_note = "not set explicitly; multiple SetComputeUnitLimit instructions make effective limit ambiguous"
+    else:
+        requested_limit = None
+        limit_note = "not set explicitly"
+
+    if len(price_occurrences) == 1:
+        requested_price: int | None = price_occurrences[0]["value"]
+        price_note = "explicitly set via SetComputeUnitPrice"
+    elif len(price_occurrences) > 1:
+        requested_price = None
+        price_note = "ambiguous; multiple SetComputeUnitPrice instructions present"
+    else:
+        requested_price = None
+        price_note = "not set explicitly (runtime compute_unit_price defaults to 0)"
+
+    requested_heap_bytes = heap_occurrences[0]["value"] if len(heap_occurrences) == 1 else None
+    loaded_accounts_limit = loaded_size_occurrences[0]["value"] if len(loaded_size_occurrences) == 1 else None
+
+    raw_cu = meta.get("computeUnitsConsumed")
+    consumed_units: int | None = raw_cu if (_is_int(raw_cu) and raw_cu >= 0) else None
+
+    if requested_limit is not None and consumed_units is not None:
+        headroom_units: int | None = requested_limit - consumed_units
+        if requested_limit == 0:
+            headroom_percent: float | None = None
+            headroom_percent_note: str | None = "undefined when requested_compute_unit_limit is 0"
+        else:
+            headroom_percent = round(((requested_limit - consumed_units) * 100) / requested_limit, 2)
+            headroom_percent_note = None
+        near_limit: bool | None = (10 * consumed_units) >= (9 * requested_limit)
+    else:
+        headroom_units = None
+        headroom_percent = None
+        headroom_percent_note = None
+        near_limit = None
+
+    if requested_limit is not None and requested_price is not None:
+        # Exact integer arithmetic: ceil(limit * price_micro_lamports / 1_000_000)
+        priority_fee_lamports: int | None = (requested_limit * requested_price + 999_999) // 1_000_000
+    else:
+        priority_fee_lamports = None
+
+    raw_fee = meta.get("fee")
+    actual_fee: int | None = raw_fee if (_is_int(raw_fee) and raw_fee >= 0) else None
+    raw_sigs = tx_obj.get("signatures")
+    signature_count: int | None = len(raw_sigs) if (isinstance(raw_sigs, list) and len(raw_sigs) > 0) else None
+
+    fee_cross_check = _build_fee_cross_check(
+        actual_fee=actual_fee,
+        signature_count=signature_count,
+        priority_fee_lamports=priority_fee_lamports,
+        price_occurrences=price_occurrences,
+        limit_occurrences=limit_occurrences,
+        has_undecoded_cb=has_undecoded_cb,
+        has_precompile=bool(precompile_programs),
+        precompile_programs=precompile_programs,
+    )
+
+    raw_logs = meta.get("logMessages")
+    log_observations, log_obs_total, compute_limit_exceeded, exhausted_evidence = _inspect_compute_logs(
+        raw_logs, raw_err
+    )
+    logs, logs_total, logs_truncated, head_lines, tail_lines = _extract_logs_parts(raw_logs)
+
+    cb_total = len(cb_instructions)
+    cb_truncated = cb_total > MAX_INSTRUCTIONS
+    if cb_truncated:
+        cb_instructions = cb_instructions[:MAX_INSTRUCTIONS]
+
+    slot = tx_raw.get("slot") if _is_int(tx_raw.get("slot")) else None
+    block_time = tx_raw.get("blockTime") if _is_int(tx_raw.get("blockTime")) else None
+    raw_version = tx_raw.get("version")
+    version = raw_version if (isinstance(raw_version, str) or _is_int(raw_version)) else None
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "outcome": outcome,
+        "status": status,
+        "found": True,
+        "signature": signature,
+        "network": rpc.scrub_urls(str(network)),
+        "endpoint_source": rpc.scrub_urls(str(endpoint_source)),
+        "commitment": commitment,
+        "latency_ms": latency_ms,
+        "slot": slot,
+        "block_time": block_time,
+        "version": version,
+        "error": clean_err,
+        "compute_budget_instructions": cb_instructions,
+        "compute_budget_instructions_total": cb_total,
+        "compute_budget_instructions_truncated": cb_truncated,
+        "requested_compute_unit_limit": requested_limit,
+        "requested_compute_unit_limit_note": limit_note,
+        "requested_compute_unit_price_micro_lamports": requested_price,
+        "requested_compute_unit_price_note": price_note,
+        "requested_heap_frame_bytes": requested_heap_bytes,
+        "loaded_accounts_data_size_limit_bytes": loaded_accounts_limit,
+        "compute_units_consumed": consumed_units,
+        "headroom_units": headroom_units,
+        "headroom_percent": headroom_percent,
+        "near_limit": near_limit,
+        "near_limit_heuristic": (
+            "Heuristic: true when compute_units_consumed >= 90% of explicitly "
+            "requested_compute_unit_limit (null when comparison cannot be made)."
+        ),
+        "priority_fee_lamports": priority_fee_lamports,
+        "fee_lamports": actual_fee,
+        "transaction_signature_count": signature_count,
+        "duplicates": {
+            "set_compute_unit_limit": _summarize_duplicate_variant(
+                limit_occurrences, variant_name="SetComputeUnitLimit"
+            ),
+            "set_compute_unit_price": _summarize_duplicate_variant(
+                price_occurrences, variant_name="SetComputeUnitPrice"
+            ),
+        },
+        "fee_cross_check": fee_cross_check,
+        "compute_limit_exceeded": compute_limit_exceeded,
+        "compute_limit_exceeded_evidence": exhausted_evidence,
+        "log_compute_observations": log_observations,
+        "log_compute_observations_total": log_obs_total,
+        "log_compute_note": (
+            "In 'consumed X of Y compute units' logs, Y is remaining compute budget at "
+            "that execution point, not necessarily requested_compute_unit_limit. "
+            "meta.computeUnitsConsumed is authoritative."
+        ),
+        "logs_trust": "untrusted_program_logs",
+        "logs_notice": _LOGS_NOTICE,
+        "logs": logs,
+        "logs_total": logs_total,
+        "logs_truncated": logs_truncated,
+        "truncated": bool(logs_truncated or cb_truncated),
+    }
+    if headroom_percent_note is not None:
+        payload["headroom_percent_note"] = headroom_percent_note
+
+    return _enforce_output_ceiling(payload, log_parts=(head_lines, tail_lines))
+
+
+def solana_analyze_compute(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    """Analyze ComputeBudget instructions, CU consumption, priority fees, and fee consistency."""
+    del kwargs
+
+    compute_extra = {
+        "found": None,
+        "requested_compute_unit_limit": None,
+        "compute_units_consumed": None,
+        "priority_fee_lamports": None,
+    }
+    fetched, error_json = _fetch_transaction_payload(
+        tool_name="solana_analyze_compute",
+        args=args,
+        error_extra=compute_extra,
+    )
+    if error_json is not None or fetched is None:
+        return error_json or _outcome_error_json(
+            outcome="rpc_error",
+            code="INTERNAL_ERROR",
+            message="Transaction fetch failed unexpectedly.",
+            extra=compute_extra,
+        )
+
+    tx_raw = fetched["tx_raw"]
+    if tx_raw is None:
+        return json.dumps(
+            {
+                "ok": True,
+                "outcome": "not_found",
+                "status": "not_found",
+                "found": False,
+                "signature": fetched["signature"],
+                "network": fetched["network"],
+                "endpoint_source": fetched["endpoint_source"],
+                "commitment": fetched["commitment"],
+                "latency_ms": fetched["latency_ms"],
+                "error": None,
+                "requested_compute_unit_limit": None,
+                "compute_units_consumed": None,
+                "priority_fee_lamports": None,
+            }
+        )
+
+    return _build_compute_analysis_payload(
+        tx_raw=tx_raw,
+        signature=fetched["signature"],
+        network=fetched["network"],
+        endpoint_source=fetched["endpoint_source"],
+        commitment=fetched["commitment"],
+        latency_ms=fetched["latency_ms"],
+    )
+
+
 TOOL_HANDLERS: dict[str, Callable[..., str]] = {
     "solana_check_rpc": solana_check_rpc,
     "solana_analyze_transaction": solana_analyze_transaction,
     "solana_get_account_info": solana_get_account_info,
     "solana_simulate_transaction": solana_simulate_transaction,
     "solana_diagnose_transaction": solana_diagnose_transaction,
+    "solana_analyze_compute": solana_analyze_compute,
 }
 
 __all__ = [
@@ -2443,5 +3080,6 @@ __all__ = [
     "solana_get_account_info",
     "solana_simulate_transaction",
     "solana_diagnose_transaction",
+    "solana_analyze_compute",
     "TOOL_HANDLERS",
 ]

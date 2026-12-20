@@ -355,6 +355,25 @@ def _reject_keypair_or_mnemonic_text(stripped: str, *, label: str) -> None:
         raise ValueError(f"{label} must not contain whitespace.")
 
 
+def decode_base58(value: str, *, label: str = "Base58 data") -> bytes:
+    """Decode a base58-encoded string into raw bytes; empty string yields b''."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a base58-encoded string.")
+    if value == "":
+        return b""
+
+    n = 0
+    for ch in value:
+        idx = _BASE58_INDEX.get(ch)
+        if idx is None:
+            raise ValueError(f"Invalid {label.lower()}: contains non-base58 characters.")
+        n = n * 58 + idx
+
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n > 0 else b""
+    leading_zeros = len(value) - len(value.lstrip("1"))
+    return (b"\x00" * leading_zeros) + raw
+
+
 def _validate_base58_bytes(value: Any, *, expected_bytes: int, label: str) -> str:
     if isinstance(value, (list, tuple, bytes, bytearray)):
         raise ValueError(
@@ -369,18 +388,8 @@ def _validate_base58_bytes(value: Any, *, expected_bytes: int, label: str) -> st
 
     _reject_keypair_or_mnemonic_text(stripped, label=label)
 
-    n = 0
-    for ch in stripped:
-        idx = _BASE58_INDEX.get(ch)
-        if idx is None:
-            raise ValueError(
-                f"Invalid {label.lower()}: contains non-base58 characters."
-            )
-        n = n * 58 + idx
-
-    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n > 0 else b""
-    leading_zeros = len(stripped) - len(stripped.lstrip("1"))
-    decoded_len = leading_zeros + len(raw)
+    decoded = decode_base58(stripped, label=label)
+    decoded_len = len(decoded)
 
     if expected_bytes == 32 and decoded_len == 64:
         raise ValueError(

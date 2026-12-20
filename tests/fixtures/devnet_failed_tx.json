@@ -1,0 +1,169 @@
+﻿{
+    "blockTime":  1797523635,
+    "meta":  {
+                 "computeUnitsConsumed":  331766,
+                 "costUnits":  334243,
+                 "err":  {
+                             "InstructionError":  [
+                                                      3,
+                                                      {
+                                                          "Custom":  21
+                                                      }
+                                                  ]
+                         },
+                 "fee":  39922,
+                 "innerInstructions":  [
+
+                                       ],
+                 "logMessages":  [
+                                     "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+                                     "Program ComputeBudget111111111111111111111111111111 success",
+                                     "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+                                     "Program ComputeBudget111111111111111111111111111111 success",
+                                     "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+                                     "Program ComputeBudget111111111111111111111111111111 success",
+                                     "Program GGFRJr9dwzq5g4Dj4w1gN9DdSwhVz1McfUGtekiECMrr invoke [1]",
+                                     "Program GGFRJr9dwzq5g4Dj4w1gN9DdSwhVz1McfUGtekiECMrr consumed 331316 of 356050 compute units",
+                                     "Program GGFRJr9dwzq5g4Dj4w1gN9DdSwhVz1McfUGtekiECMrr failed: custom program error: 0x15"
+                                 ],
+                 "postBalances":  [
+                                      525817,
+                                      0,
+                                      1,
+                                      1,
+                                      0,
+                                      1011054080,
+                                      700400,
+                                      833120
+                                  ],
+                 "postTokenBalances":  [
+
+                                       ],
+                 "preBalances":  [
+                                     565739,
+                                     0,
+                                     1,
+                                     1,
+                                     0,
+                                     1011054080,
+                                     700400,
+                                     833120
+                                 ],
+                 "preTokenBalances":  [
+
+                                      ],
+                 "rewards":  [
+
+                             ],
+                 "status":  {
+                                "Err":  {
+                                            "InstructionError":  [
+                                                                     3,
+                                                                     {
+                                                                         "Custom":  21
+                                                                     }
+                                                                 ]
+                                        }
+                            }
+             },
+    "slot":  534114678,
+    "transaction":  {
+                        "message":  {
+                                        "accountKeys":  [
+                                                            {
+                                                                "pubkey":  "GvJfCo4CryELcnRFwJfbFzqupKaFRyGmHH6SnoeQKQg2",
+                                                                "signer":  true,
+                                                                "source":  "transaction",
+                                                                "writable":  true
+                                                            },
+                                                            {
+                                                                "pubkey":  "4CM6bj5hcdQ7L1irTHh9ro4umJtJcyATwJy7NN3Rzddg",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  true
+                                                            },
+                                                            {
+                                                                "pubkey":  "11111111111111111111111111111111",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            },
+                                                            {
+                                                                "pubkey":  "ComputeBudget111111111111111111111111111111",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            },
+                                                            {
+                                                                "pubkey":  "Sysvar1nstructions1111111111111111111111111",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            },
+                                                            {
+                                                                "pubkey":  "5iDH2fZy6jstCpHRvnVxAKY5xqnS63ohAyayvVNPLBHJ",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            },
+                                                            {
+                                                                "pubkey":  "FyWgK7uQnLbSMNUseM3uCL5jGwH5TPh2SHz87Av91mhD",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            },
+                                                            {
+                                                                "pubkey":  "GGFRJr9dwzq5g4Dj4w1gN9DdSwhVz1McfUGtekiECMrr",
+                                                                "signer":  false,
+                                                                "source":  "transaction",
+                                                                "writable":  false
+                                                            }
+                                                        ],
+                                        "instructions":  [
+                                                             {
+                                                                 "accounts":  [
+
+                                                                              ],
+                                                                 "data":  "Ht8TJw",
+                                                                 "programId":  "ComputeBudget111111111111111111111111111111",
+                                                                 "stackHeight":  1
+                                                             },
+                                                             {
+                                                                 "accounts":  [
+
+                                                                              ],
+                                                                 "data":  "3gyLs1snsgCf",
+                                                                 "programId":  "ComputeBudget111111111111111111111111111111",
+                                                                 "stackHeight":  1
+                                                             },
+                                                             {
+                                                                 "accounts":  [
+
+                                                                              ],
+                                                                 "data":  "TB8KaB",
+                                                                 "programId":  "ComputeBudget111111111111111111111111111111",
+                                                                 "stackHeight":  1
+                                                             },
+                                                             {
+                                                                 "accounts":  [
+                                                                                  "GvJfCo4CryELcnRFwJfbFzqupKaFRyGmHH6SnoeQKQg2",
+                                                                                  "5iDH2fZy6jstCpHRvnVxAKY5xqnS63ohAyayvVNPLBHJ",
+                                                                                  "FyWgK7uQnLbSMNUseM3uCL5jGwH5TPh2SHz87Av91mhD",
+                                                                                  "4CM6bj5hcdQ7L1irTHh9ro4umJtJcyATwJy7NN3Rzddg",
+                                                                                  "Sysvar1nstructions1111111111111111111111111",
+                                                                                  "11111111111111111111111111111111"
+                                                                              ],
+                                                                 "data":  "2fPJi1v13khYekzhbQjY4FRP3mXUUzfSCMm2289AzJCFyY4CUL5MU5hcJmRGrLgu6tX5vGzenVN6vsx6MYEQpRCs9FPQZfad3GpTpR2k4TB9P7aoA1tH3YvHWq4J1NePmMuxSmeEKDTr8LYfSpdYu71JcSofa78AigGwzZFBBPbMbRzTyPLXrTTbwPwtmusiDdXcTz5LfSonFbTPNorRM4tcALuXZing8MrQtouVeJ4TKCRQoryhzjSqBU2s5FYjPMwWefjm2nSqstVa3ek1kRKwpni32WhFaw1GJbiBr8zVx7ShR4v3xCszkPAotGTTqRqct1yd4oi4Q8W9BaTqrJhBGn4S1VAts6EVJhxACaKzDEaWU1rMGJidfUxN6vaY5HMg8MAYc4mZKVPhuYKD3X3iwhk5tJZBLtiSuJxk9wG2TRbGwynGKEvv7yw9WhQCHm2zUmSepMe9Pqdb8SXxa3CHVAYjBF8uTrP8LCK5mVrYAKpSmoG3AFKzkuYVHJAqZQW2oC5n9ouT4d",
+                                                                 "programId":  "GGFRJr9dwzq5g4Dj4w1gN9DdSwhVz1McfUGtekiECMrr",
+                                                                 "stackHeight":  1
+                                                             }
+                                                         ],
+                                        "recentBlockhash":  "4Z9Ksr8EH51ogus3tarTVkYSnQwDBq6Q1VJgUmTGnQes"
+                                    },
+                        "signatures":  [
+                                           "3DyVPKSCabV7LnmiuncuKtswmFzCyc44B1gSMnrQDxWDK67fioRHJTS1STbzYzBja5wWwtX89EjoaAxsZt9ih4A2"
+                                       ]
+                    },
+    "transactionIndex":  17,
+    "version":  "legacy"
+}

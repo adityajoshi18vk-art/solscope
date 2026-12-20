@@ -182,12 +182,44 @@ SOLANA_DIAGNOSE_TRANSACTION: dict[str, Any] = {
     },
 }
 
+SOLANA_ANALYZE_COMPUTE: dict[str, Any] = {
+    "name": "solana_analyze_compute",
+    "description": (
+        "Inspect Solana transaction compute-budget configuration, CU consumption, "
+        "headroom, integer priority fee, and signature/fee cross-check in read-only "
+        "mode via a single getTransaction call. Decodes ComputeBudget111111111111111111111111111111 "
+        "instructions strictly by verified Borsh layout without inventing default limits."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "signature": {
+                "type": "string",
+                "description": (
+                    "Base58-encoded 64-byte Solana transaction signature to inspect. "
+                    "Never pass private keys, keypair byte arrays, or seed phrases."
+                ),
+            },
+            "commitment": {
+                "type": "string",
+                "enum": ["confirmed", "finalized"],
+                "description": (
+                    "Optional Solana commitment level ('confirmed' or 'finalized'). "
+                    "Defaults to 'confirmed'."
+                ),
+            },
+        },
+        "required": ["signature"],
+    },
+}
+
 ALL_SCHEMAS: tuple[dict[str, Any], ...] = (
     SOLANA_CHECK_RPC,
     SOLANA_ANALYZE_TRANSACTION,
     SOLANA_GET_ACCOUNT_INFO,
     SOLANA_SIMULATE_TRANSACTION,
     SOLANA_DIAGNOSE_TRANSACTION,
+    SOLANA_ANALYZE_COMPUTE,
 )
 
 __all__ = [
@@ -196,5 +228,6 @@ __all__ = [
     "SOLANA_GET_ACCOUNT_INFO",
     "SOLANA_SIMULATE_TRANSACTION",
     "SOLANA_DIAGNOSE_TRANSACTION",
+    "SOLANA_ANALYZE_COMPUTE",
     "ALL_SCHEMAS",
 ]
