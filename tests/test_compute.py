@@ -619,6 +619,9 @@ def test_captured_devnet_failed_tx_regression_fixture(
     assert res["outcome"] == "failed_on_chain"
     assert res["error"] == {"InstructionError": [3, {"Custom": 21}]}
     assert res["requested_compute_unit_limit"] == 356_500
+    assert res["effective_compute_unit_limit"] == 356_500
+    assert res["compute_unit_limit_clamped"] is False
+    assert res["compute_unit_limit_clamp_note"] is None
     assert res["requested_compute_unit_price_micro_lamports"] == 97_956
     assert res["loaded_accounts_data_size_limit_bytes"] == 67_108_864
     assert res["compute_units_consumed"] == 331_766
@@ -657,3 +660,52 @@ def test_invalid_inputs_and_never_broadcasts(mock_tx_rpc: Callable[..., httpx.Mo
     assert calls == []
     assert "sendTransaction" not in rpc.READ_ONLY_RPC_METHODS
     assert "sendRawTransaction" not in rpc.READ_ONLY_RPC_METHODS
+
+
+@pytest.mark.parametrize(
+    ("requested_limit", "expected_effective", "expect_clamped"),
+    [
+        (1_400_000, 1_400_000, False),
+        (1_400_001, 1_400_000, True),
+        (2_000_000, 1_400_000, True),
+    ],
+)
+def test_max_compute_unit_limit_clamp_and_fee_consistency(
+    mock_tx_rpc: Callable[..., httpx.MockTransport],
+    requested_limit: int,
+    expected_effective: int,
+    expect_clamped: bool,
+) -> None:
+    # price = 1_000_000 -> 1 lamport per effective CU (1_400_000 prio at clamp)
+    # Using price = 1_000_000 makes 1_400_001 * price differ from 1_400_000 * price!
+    price = 1_000_000
+    expected_prio = (expected_effective * price + 999_999) // 1_000_000
+    consumed = 1_260_000  # 90% of 1_400_000 (but 63% of 2_000_000)
+
+    tx = _make_tx(
+        instructions=[
+            {"programId": tools.COMPUTE_BUDGET_PROGRAM_ID, "accounts": [], "data": _cb_limit(requested_limit)},
+            {"programId": tools.COMPUTE_BUDGET_PROGRAM_ID, "accounts": [], "data": _cb_price(price)},
+        ],
+        fee=5000 + expected_prio,
+        consumed=consumed,
+    )
+    mock_tx_rpc(tx)
+
+    res = json.loads(tools.solana_analyze_compute({"signature": VALID_SIG}))
+    assert res["requested_compute_unit_limit"] == requested_limit
+    assert res["effective_compute_unit_limit"] == expected_effective
+    assert res["compute_unit_limit_clamped"] is expect_clamped
+    if expect_clamped:
+        assert "1400000" in res["compute_unit_limit_clamp_note"]
+        assert str(requested_limit) in res["compute_unit_limit_clamp_note"]
+    else:
+        assert res["compute_unit_limit_clamp_note"] is None
+
+    assert res["priority_fee_lamports"] == expected_prio
+    assert res["headroom_units"] == expected_effective - consumed
+    assert res["headroom_percent"] == 10.0
+    assert res["near_limit"] is True
+    assert res["fee_cross_check"]["status"] == "consistent"
+    assert res["fee_cross_check"]["expected_fee_lamports"] == 5000 + expected_prio
+    assert res["fee_cross_check"]["actual_fee_lamports"] == 5000 + expected_prio

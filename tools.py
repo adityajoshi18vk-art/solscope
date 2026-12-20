@@ -2426,9 +2426,12 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
 #     2: SetComputeUnitLimit(u32) -> 5 bytes total (u8 tag + u32 LE)
 #     3: SetComputeUnitPrice(u64) -> 9 bytes total (u8 tag + u64 LE micro-lamports)
 #     4: SetLoadedAccountsDataSizeLimit(u32) -> 5 bytes total (u8 tag + u32 LE)
-# - Duplicate ComputeBudget rejection & default compute_unit_price = 0:
+# - Duplicate ComputeBudget rejection, MAX_COMPUTE_UNIT_LIMIT clamp, & default compute_unit_price = 0:
 #   https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/compute-budget-instruction/src/compute_budget_instruction_details.rs
-#   (commit a2d903634284021235b00e57da3e26633c6046ad, L127-L132, L157-L180)
+#   (commit a2d903634284021235b00e57da3e26633c6046ad, L119-L132, L157-L180)
+# - MAX_COMPUTE_UNIT_LIMIT = 1_400_000 runtime clamp constant:
+#   https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/program-runtime/src/execution_budget.rs#L26
+#   (commit a2d903634284021235b00e57da3e26633c6046ad, L26)
 # - Priority fee rounding formula ceil(limit * price / 1_000_000):
 #   https://github.com/anza-xyz/agave/blob/a2d903634284021235b00e57da3e26633c6046ad/compute-budget/src/compute_budget_limits.rs
 #   (commit a2d903634284021235b00e57da3e26633c6046ad, L30, L54-L67)
@@ -2438,6 +2441,12 @@ def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: An
 # ---------------------------------------------------------------------------
 
 COMPUTE_BUDGET_PROGRAM_ID: str = "ComputeBudget111111111111111111111111111111"
+MAX_COMPUTE_UNIT_LIMIT: int = 1_400_000
+_MAX_COMPUTE_UNIT_LIMIT_SOURCE: str = (
+    "https://github.com/anza-xyz/agave/blob/"
+    "a2d903634284021235b00e57da3e26633c6046ad/"
+    "program-runtime/src/execution_budget.rs#L26"
+)
 _PRECOMPILE_SIG_PROGRAM_IDS: frozenset[str] = frozenset(
     {
         "Ed25519SigVerify111111111111111111111111111",
@@ -2855,12 +2864,27 @@ def _build_compute_analysis_payload(
 
     if len(limit_occurrences) == 1:
         requested_limit: int | None = limit_occurrences[0]["value"]
+        effective_limit: int | None = min(requested_limit, MAX_COMPUTE_UNIT_LIMIT)
+        limit_clamped = requested_limit > MAX_COMPUTE_UNIT_LIMIT
+        limit_clamp_note: str | None = (
+            f"Requested compute unit limit ({requested_limit}) exceeds runtime "
+            f"MAX_COMPUTE_UNIT_LIMIT ({MAX_COMPUTE_UNIT_LIMIT}); clamped to "
+            f"{effective_limit} ({_MAX_COMPUTE_UNIT_LIMIT_SOURCE})."
+            if limit_clamped
+            else None
+        )
         limit_note = "explicitly set via SetComputeUnitLimit"
     elif len(limit_occurrences) > 1:
         requested_limit = None
+        effective_limit = None
+        limit_clamped = False
+        limit_clamp_note = None
         limit_note = "not set explicitly; multiple SetComputeUnitLimit instructions make effective limit ambiguous"
     else:
         requested_limit = None
+        effective_limit = None
+        limit_clamped = False
+        limit_clamp_note = None
         limit_note = "not set explicitly"
 
     if len(price_occurrences) == 1:
@@ -2879,24 +2903,24 @@ def _build_compute_analysis_payload(
     raw_cu = meta.get("computeUnitsConsumed")
     consumed_units: int | None = raw_cu if (_is_int(raw_cu) and raw_cu >= 0) else None
 
-    if requested_limit is not None and consumed_units is not None:
-        headroom_units: int | None = requested_limit - consumed_units
-        if requested_limit == 0:
+    if effective_limit is not None and consumed_units is not None:
+        headroom_units: int | None = effective_limit - consumed_units
+        if effective_limit == 0:
             headroom_percent: float | None = None
-            headroom_percent_note: str | None = "undefined when requested_compute_unit_limit is 0"
+            headroom_percent_note: str | None = "undefined when effective_compute_unit_limit is 0"
         else:
-            headroom_percent = round(((requested_limit - consumed_units) * 100) / requested_limit, 2)
+            headroom_percent = round(((effective_limit - consumed_units) * 100) / effective_limit, 2)
             headroom_percent_note = None
-        near_limit: bool | None = (10 * consumed_units) >= (9 * requested_limit)
+        near_limit: bool | None = (10 * consumed_units) >= (9 * effective_limit)
     else:
         headroom_units = None
         headroom_percent = None
         headroom_percent_note = None
         near_limit = None
 
-    if requested_limit is not None and requested_price is not None:
-        # Exact integer arithmetic: ceil(limit * price_micro_lamports / 1_000_000)
-        priority_fee_lamports: int | None = (requested_limit * requested_price + 999_999) // 1_000_000
+    if effective_limit is not None and requested_price is not None:
+        # Exact integer arithmetic: ceil(effective_limit * price_micro_lamports / 1_000_000)
+        priority_fee_lamports: int | None = (effective_limit * requested_price + 999_999) // 1_000_000
     else:
         priority_fee_lamports = None
 
@@ -2950,6 +2974,9 @@ def _build_compute_analysis_payload(
         "compute_budget_instructions_total": cb_total,
         "compute_budget_instructions_truncated": cb_truncated,
         "requested_compute_unit_limit": requested_limit,
+        "effective_compute_unit_limit": effective_limit,
+        "compute_unit_limit_clamped": limit_clamped,
+        "compute_unit_limit_clamp_note": limit_clamp_note,
         "requested_compute_unit_limit_note": limit_note,
         "requested_compute_unit_price_micro_lamports": requested_price,
         "requested_compute_unit_price_note": price_note,
@@ -2960,8 +2987,9 @@ def _build_compute_analysis_payload(
         "headroom_percent": headroom_percent,
         "near_limit": near_limit,
         "near_limit_heuristic": (
-            "Heuristic: true when compute_units_consumed >= 90% of explicitly "
-            "requested_compute_unit_limit (null when comparison cannot be made)."
+            "Heuristic: true when compute_units_consumed >= 90% of "
+            "effective_compute_unit_limit (requested limit clamped to 1,400,000; "
+            "null when comparison cannot be made)."
         ),
         "priority_fee_lamports": priority_fee_lamports,
         "fee_lamports": actual_fee,
@@ -3004,6 +3032,8 @@ def solana_analyze_compute(args: dict[str, Any] | None = None, **kwargs: Any) ->
     compute_extra = {
         "found": None,
         "requested_compute_unit_limit": None,
+        "effective_compute_unit_limit": None,
+        "compute_unit_limit_clamped": False,
         "compute_units_consumed": None,
         "priority_fee_lamports": None,
     }
@@ -3035,6 +3065,8 @@ def solana_analyze_compute(args: dict[str, Any] | None = None, **kwargs: Any) ->
                 "latency_ms": fetched["latency_ms"],
                 "error": None,
                 "requested_compute_unit_limit": None,
+                "effective_compute_unit_limit": None,
+                "compute_unit_limit_clamped": False,
                 "compute_units_consumed": None,
                 "priority_fee_lamports": None,
             }
