@@ -149,11 +149,45 @@ SOLANA_SIMULATE_TRANSACTION: dict[str, Any] = {
     },
 }
 
+SOLANA_DIAGNOSE_TRANSACTION: dict[str, Any] = {
+    "name": "solana_diagnose_transaction",
+    "description": (
+        "Produce an evidence-backed diagnosis of a Solana transaction failure in "
+        "read-only mode (single getTransaction call with jsonParsed encoding). "
+        "Correlates InstructionError top-level index, CPI/inner instruction stack, "
+        "exact sanitized program log lines, and a verified static error registry "
+        "(System Program, SPL Token, Associated Token Account, and Anchor framework). "
+        "Unknown programs/codes remain undecoded and never guessed."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "signature": {
+                "type": "string",
+                "description": (
+                    "Base58-encoded 64-byte Solana transaction signature to diagnose. "
+                    "Never pass private keys, keypair byte arrays, or seed phrases."
+                ),
+            },
+            "commitment": {
+                "type": "string",
+                "enum": ["confirmed", "finalized"],
+                "description": (
+                    "Optional Solana commitment level ('confirmed' or 'finalized'). "
+                    "Defaults to 'confirmed'."
+                ),
+            },
+        },
+        "required": ["signature"],
+    },
+}
+
 ALL_SCHEMAS: tuple[dict[str, Any], ...] = (
     SOLANA_CHECK_RPC,
     SOLANA_ANALYZE_TRANSACTION,
     SOLANA_GET_ACCOUNT_INFO,
     SOLANA_SIMULATE_TRANSACTION,
+    SOLANA_DIAGNOSE_TRANSACTION,
 )
 
 __all__ = [
@@ -161,5 +195,6 @@ __all__ = [
     "SOLANA_ANALYZE_TRANSACTION",
     "SOLANA_GET_ACCOUNT_INFO",
     "SOLANA_SIMULATE_TRANSACTION",
+    "SOLANA_DIAGNOSE_TRANSACTION",
     "ALL_SCHEMAS",
 ]

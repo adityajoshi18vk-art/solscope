@@ -15,6 +15,7 @@ provides_tools:
   - solana_analyze_transaction
   - solana_get_account_info
   - solana_simulate_transaction
+  - solana_diagnose_transaction
 
 provides_hooks: []
 requires_env: []

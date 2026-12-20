@@ -13,8 +13,9 @@ import threading
 from typing import Any, Callable
 
 if __package__:
-    from . import rpc
+    from . import errors, rpc
 else:
+    import errors
     import rpc
 
 logger = logging.getLogger("hermes.plugins.solscope")
@@ -804,7 +805,7 @@ def _extract_failing_instruction_index(err: Any) -> int | None:
     return None
 
 
-def _build_transaction_analysis(
+def _assemble_transaction_analysis(
     *,
     tx_raw: dict[str, Any],
     signature: str,
@@ -812,7 +813,7 @@ def _build_transaction_analysis(
     endpoint_source: str,
     commitment: str,
     latency_ms: Any,
-) -> str:
+) -> tuple[dict[str, Any], tuple[list[str], list[str]]]:
     raw_meta = tx_raw.get("meta")
     tx_obj = tx_raw.get("transaction") if isinstance(tx_raw.get("transaction"), dict) else {}
     message = tx_obj.get("message") if isinstance(tx_obj.get("message"), dict) else {}
@@ -915,75 +916,100 @@ def _build_transaction_analysis(
         "logs_truncated": logs_truncated,
         "truncated": truncated,
     }
-    return _enforce_output_ceiling(payload, log_parts=(head_lines, tail_lines))
+    return payload, (head_lines, tail_lines)
 
 
-def solana_analyze_transaction(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
-    """Fetch and inspect a Solana transaction in read-only mode, returning bounded JSON."""
-    del kwargs
+def _build_transaction_analysis(
+    *,
+    tx_raw: dict[str, Any],
+    signature: str,
+    network: str,
+    endpoint_source: str,
+    commitment: str,
+    latency_ms: Any,
+) -> str:
+    payload, log_parts = _assemble_transaction_analysis(
+        tx_raw=tx_raw,
+        signature=signature,
+        network=network,
+        endpoint_source=endpoint_source,
+        commitment=commitment,
+        latency_ms=latency_ms,
+    )
+    return _enforce_output_ceiling(payload, log_parts=log_parts)
 
-    tx_extra = {"found": None, "failing_instruction_index": None}
 
+def _fetch_transaction_payload(
+    *,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    error_extra: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate arguments and fetch a transaction once via getTransaction.
+
+    Returns ``(fetched_bundle, None)`` on RPC response, or ``(None, error_json)``
+    on invalid input or RPC/internal error.
+    """
     if args is None:
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="MISSING_SIGNATURE",
             message="Missing required 'signature' parameter.",
-            extra=tx_extra,
+            extra=error_extra,
         )
     if not isinstance(args, dict):
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="INVALID_ARGUMENTS",
             message="Tool arguments must be a JSON object.",
-            extra=tx_extra,
+            extra=error_extra,
         )
 
     raw_signature = args.get("signature")
     if isinstance(raw_signature, (list, tuple, bytes, bytearray)):
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="INVALID_SIGNATURE",
             message="Private keys, keypair byte arrays, and raw secret bytes are never accepted.",
-            extra=tx_extra,
+            extra=error_extra,
         )
     if not isinstance(raw_signature, str):
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="INVALID_SIGNATURE",
             message="Missing or invalid 'signature'; expected a base58-encoded 64-byte transaction signature.",
-            extra=tx_extra,
+            extra=error_extra,
         )
 
     try:
         clean_sig = rpc.validate_signature(raw_signature)
     except ValueError as exc:
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="INVALID_SIGNATURE",
             message=rpc.scrub_urls(str(exc)),
-            extra=tx_extra,
+            extra=error_extra,
         )
 
     commitment = args.get("commitment")
     if commitment is not None:
         if not isinstance(commitment, str) or commitment not in VALID_TX_COMMITMENTS:
-            return _outcome_error_json(
+            return None, _outcome_error_json(
                 outcome="invalid_input",
                 code="INVALID_COMMITMENT",
                 message="Invalid commitment for transaction analysis; expected 'confirmed' or 'finalized'.",
-                extra=tx_extra,
+                extra=error_extra,
             )
 
     try:
         client = rpc.get_client(timeout_seconds=get_runtime_timeout_seconds())
         rpc_response = client.get_transaction(clean_sig, commitment=commitment)
         if not isinstance(rpc_response, dict):
-            return _outcome_error_json(
+            return None, _outcome_error_json(
                 outcome="rpc_error",
                 code="MALFORMED_RPC_RESPONSE",
                 message="Expected JSON object from RPC transaction lookup.",
-                extra={**tx_extra, "signature": clean_sig},
+                extra={**error_extra, "signature": clean_sig},
             )
 
         network = rpc.scrub_urls(str(rpc_response.get("network", "unknown")))
@@ -992,80 +1018,114 @@ def solana_analyze_transaction(args: dict[str, Any] | None = None, **kwargs: Any
         latency_ms = rpc_response.get("latency_ms")
         tx_raw = rpc_response.get("result")
 
-        if tx_raw is None:
-            return json.dumps(
-                {
-                    "ok": True,
-                    "outcome": "not_found",
-                    "status": "not_found",
-                    "found": False,
-                    "signature": clean_sig,
-                    "network": network,
-                    "endpoint_source": endpoint_source,
-                    "commitment": resolved_commitment,
-                    "latency_ms": latency_ms,
-                    "error": None,
-                    "failing_instruction_index": None,
-                }
-            )
-
-        if not isinstance(tx_raw, dict):
-            return _outcome_error_json(
+        if tx_raw is not None and not isinstance(tx_raw, dict):
+            return None, _outcome_error_json(
                 outcome="rpc_error",
                 code="MALFORMED_RPC_RESPONSE",
                 message="Expected transaction object or null from getTransaction.",
                 network=network,
-                extra={**tx_extra, "signature": clean_sig},
+                extra={**error_extra, "signature": clean_sig},
             )
 
-        return _build_transaction_analysis(
-            tx_raw=tx_raw,
-            signature=clean_sig,
-            network=network,
-            endpoint_source=endpoint_source,
-            commitment=resolved_commitment,
-            latency_ms=latency_ms,
+        return (
+            {
+                "tx_raw": tx_raw,
+                "signature": clean_sig,
+                "network": network,
+                "endpoint_source": endpoint_source,
+                "commitment": resolved_commitment,
+                "latency_ms": latency_ms,
+            },
+            None,
         )
     except ValueError as exc:
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="invalid_input",
             code="INVALID_INPUT",
             message=rpc.scrub_urls(str(exc)),
-            extra=tx_extra,
+            extra=error_extra,
         )
     except rpc.RpcError as exc:
         clean_code = _scrub_secret(str(exc.code))
         clean_network = _scrub_secret(str(exc.network))
         clean_message = _scrub_secret(str(exc.message))
         logger.warning(
-            "solana_analyze_transaction failed: code=%s network=%s message=%s",
+            "%s failed: code=%s network=%s message=%s",
+            tool_name,
             clean_code,
             clean_network,
             clean_message,
         )
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="rpc_error",
             code=clean_code,
             message=clean_message,
             network=clean_network,
             rpc_code=exc.rpc_code,
             http_status=exc.http_status,
-            extra={**tx_extra, "signature": clean_sig},
+            extra={**error_extra, "signature": clean_sig},
         )
     except Exception as exc:
         clean_message = _scrub_secret(str(exc))
         err_type = type(exc).__name__
         logger.error(
-            "solana_analyze_transaction unexpected error: type=%s message=%s",
+            "%s unexpected error: type=%s message=%s",
+            tool_name,
             err_type,
             clean_message,
         )
-        return _outcome_error_json(
+        return None, _outcome_error_json(
             outcome="rpc_error",
             code="INTERNAL_ERROR",
             message=f"Unexpected error ({err_type}): {clean_message}",
-            extra={**tx_extra, "signature": clean_sig},
+            extra={**error_extra, "signature": clean_sig},
         )
+
+
+def solana_analyze_transaction(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    """Fetch and inspect a Solana transaction in read-only mode, returning bounded JSON."""
+    del kwargs
+
+    tx_extra = {"found": None, "failing_instruction_index": None}
+    fetched, error_json = _fetch_transaction_payload(
+        tool_name="solana_analyze_transaction",
+        args=args,
+        error_extra=tx_extra,
+    )
+    if error_json is not None or fetched is None:
+        return error_json or _outcome_error_json(
+            outcome="rpc_error",
+            code="INTERNAL_ERROR",
+            message="Transaction fetch failed unexpectedly.",
+            extra=tx_extra,
+        )
+
+    tx_raw = fetched["tx_raw"]
+    if tx_raw is None:
+        return json.dumps(
+            {
+                "ok": True,
+                "outcome": "not_found",
+                "status": "not_found",
+                "found": False,
+                "signature": fetched["signature"],
+                "network": fetched["network"],
+                "endpoint_source": fetched["endpoint_source"],
+                "commitment": fetched["commitment"],
+                "latency_ms": fetched["latency_ms"],
+                "error": None,
+                "failing_instruction_index": None,
+            }
+        )
+
+    return _build_transaction_analysis(
+        tx_raw=tx_raw,
+        signature=fetched["signature"],
+        network=fetched["network"],
+        endpoint_source=fetched["endpoint_source"],
+        commitment=fetched["commitment"],
+        latency_ms=fetched["latency_ms"],
+    )
 
 
 def _decode_base64_len(b64_text: str) -> int | None:
@@ -1611,11 +1671,740 @@ def solana_simulate_transaction(args: dict[str, Any] | None = None, **kwargs: An
         )
 
 
+_INSTRUCTION_INDEXING_CONVENTION: str = (
+    "Top-level instruction_index is 0-based matching InstructionError[0] and "
+    "transaction.message.instructions. Any CPI/inner instruction position is "
+    "reported separately in inner_instruction as {parent_instruction_index, inner_index} "
+    "(both 0-based) and is never placed in instruction_index. Null means not established."
+)
+
+_LOG_INVOKE_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) invoke \[(\d+)\]$")
+_LOG_SUCCESS_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) success$")
+_LOG_FAILED_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: (.+)$")
+_CUSTOM_HEX_ERR_RE = re.compile(r"custom program error:\s*0x([0-9a-fA-F]+)")
+_MAX_DIAGNOSIS_SCAN_LOGS: int = 5000
+
+
+def _parse_raw_error_details(raw_err: Any) -> dict[str, Any]:
+    """Extract InstructionError index, custom code, and sanitized code text."""
+    if isinstance(raw_err, dict) and "InstructionError" in raw_err:
+        ie = raw_err.get("InstructionError")
+        if not (isinstance(ie, (list, tuple)) and len(ie) >= 2 and _is_int(ie[0]) and ie[0] >= 0):
+            return {
+                "kind": "malformed_instruction_error",
+                "reported_top_index": None,
+                "custom_code": None,
+                "error_code": None,
+            }
+        reported_idx = ie[0]
+        detail = ie[1]
+        if isinstance(detail, dict) and "Custom" in detail and _is_int(detail["Custom"]) and detail["Custom"] >= 0:
+            code_num = detail["Custom"]
+            return {
+                "kind": "instruction_custom",
+                "reported_top_index": reported_idx,
+                "custom_code": code_num,
+                "error_code": f"Custom: {code_num}",
+            }
+        if isinstance(detail, str) and detail:
+            return {
+                "kind": "instruction_variant",
+                "reported_top_index": reported_idx,
+                "custom_code": None,
+                "error_code": _sanitize_untrusted_text(detail, max_len=128)[0],
+            }
+        if isinstance(detail, dict) and len(detail) == 1:
+            variant_key = next(iter(detail.keys()))
+            return {
+                "kind": "instruction_variant",
+                "reported_top_index": reported_idx,
+                "custom_code": None,
+                "error_code": _sanitize_untrusted_text(str(variant_key), max_len=128)[0],
+            }
+        return {
+            "kind": "malformed_instruction_detail",
+            "reported_top_index": reported_idx,
+            "custom_code": None,
+            "error_code": _sanitize_untrusted_text(json.dumps(detail, ensure_ascii=True, default=str), max_len=128)[0],
+        }
+
+    if isinstance(raw_err, str) and raw_err:
+        return {
+            "kind": "transaction_error",
+            "reported_top_index": None,
+            "custom_code": None,
+            "error_code": _sanitize_untrusted_text(raw_err, max_len=128)[0],
+        }
+
+    if isinstance(raw_err, dict) and len(raw_err) == 1:
+        variant_key = next(iter(raw_err.keys()))
+        return {
+            "kind": "transaction_error",
+            "reported_top_index": None,
+            "custom_code": None,
+            "error_code": _sanitize_untrusted_text(str(variant_key), max_len=128)[0],
+        }
+
+    return {
+        "kind": "malformed_error",
+        "reported_top_index": None,
+        "custom_code": None,
+        "error_code": None,
+    }
+
+
+def _trace_execution_logs(raw_logs: Any) -> dict[str, Any]:
+    """Walk full sanitized program logs to reconstruct top-level and CPI call frames."""
+    if not isinstance(raw_logs, list) or not raw_logs:
+        return {
+            "has_logs": False,
+            "validator_log_truncated": False,
+            "events_by_top_idx": {},
+        }
+
+    validator_log_truncated = False
+    stack: list[dict[str, Any]] = []
+    cur_top_idx = -1
+    inner_seq: dict[int, int] = {}
+    events_by_top_idx: dict[int, dict[str, Any]] = {}
+
+    for raw_line in raw_logs[:_MAX_DIAGNOSIS_SCAN_LOGS]:
+        line_text = raw_line if isinstance(raw_line, str) else str(raw_line)
+        clean_line, _ = _sanitize_untrusted_text(line_text, max_len=MAX_LOG_LINE_CHARS)
+        clean_line = _scrub_secret(clean_line)
+
+        if clean_line == "Log truncated" or clean_line.startswith("Log truncated"):
+            validator_log_truncated = True
+            continue
+
+        if clean_line.startswith("Program log: ") or clean_line.startswith("Program data: "):
+            parsed_anchor = errors.parse_anchor_error_log(clean_line)
+            if parsed_anchor is not None and stack:
+                stack[-1]["anchor_errors"].append((parsed_anchor, clean_line))
+            continue
+
+        invoke_match = _LOG_INVOKE_RE.match(clean_line)
+        if invoke_match is not None:
+            pid = invoke_match.group(1)
+            depth = int(invoke_match.group(2))
+            if depth == 1:
+                cur_top_idx += 1
+                inner_seq[cur_top_idx] = -1
+                inner_idx: int | None = None
+                events_by_top_idx.setdefault(
+                    cur_top_idx,
+                    {
+                        "top_program_id": pid,
+                        "first_failure": None,
+                        "unwind_pids": [],
+                    },
+                )
+            else:
+                if cur_top_idx >= 0:
+                    inner_seq[cur_top_idx] = inner_seq.get(cur_top_idx, -1) + 1
+                    inner_idx = inner_seq[cur_top_idx]
+                else:
+                    inner_idx = None
+            stack.append(
+                {
+                    "program_id": pid,
+                    "depth": depth,
+                    "top_index": cur_top_idx,
+                    "inner_index": inner_idx,
+                    "anchor_errors": [],
+                }
+            )
+            continue
+
+        success_match = _LOG_SUCCESS_RE.match(clean_line)
+        if success_match is not None:
+            pid = success_match.group(1)
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx]["program_id"] == pid:
+                    del stack[idx:]
+                    break
+            continue
+
+        failed_match = _LOG_FAILED_RE.match(clean_line)
+        if failed_match is not None:
+            pid = failed_match.group(1)
+            reason = failed_match.group(2)
+            matched_frame: dict[str, Any] | None = None
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx]["program_id"] == pid:
+                    matched_frame = stack[idx]
+                    del stack[idx:]
+                    break
+
+            target_top_idx = matched_frame["top_index"] if matched_frame is not None else cur_top_idx
+            if target_top_idx >= 0:
+                top_bucket = events_by_top_idx.setdefault(
+                    target_top_idx,
+                    {
+                        "top_program_id": None,
+                        "first_failure": None,
+                        "unwind_pids": [],
+                    },
+                )
+                top_bucket["unwind_pids"].append(pid)
+                if top_bucket["first_failure"] is None:
+                    top_bucket["first_failure"] = {
+                        "program_id": pid,
+                        "depth": matched_frame["depth"] if matched_frame is not None else None,
+                        "top_index": target_top_idx,
+                        "inner_index": matched_frame["inner_index"] if matched_frame is not None else None,
+                        "fail_reason": reason,
+                        "fail_line": clean_line,
+                        "anchor_errors": list(matched_frame["anchor_errors"]) if matched_frame is not None else [],
+                    }
+
+    return {
+        "has_logs": True,
+        "validator_log_truncated": validator_log_truncated,
+        "events_by_top_idx": events_by_top_idx,
+    }
+
+
+def _resolve_raw_instruction_program_id(
+    raw_instructions: Any,
+    index: int,
+    account_keys: list[dict[str, Any]],
+) -> str | None:
+    if not isinstance(raw_instructions, list) or not (0 <= index < len(raw_instructions)):
+        return None
+    normalized = _normalize_instruction(raw_instructions[index], index, account_keys, index_key="index")
+    pid = normalized.get("program_id")
+    return pid if isinstance(pid, str) and pid else None
+
+
+def _resolve_verified_inner_instruction(
+    raw_inner_groups: Any,
+    account_keys: list[dict[str, Any]],
+    *,
+    parent_idx: int,
+    inner_idx: int | None,
+    expected_pid: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Verify inner instruction position against meta.innerInstructions when present.
+
+    Returns ``(inner_instruction_ref, metadata_conflict)``.
+    """
+    if inner_idx is None or inner_idx < 0:
+        return None, False
+
+    if isinstance(raw_inner_groups, list):
+        for group in raw_inner_groups:
+            if not isinstance(group, dict) or group.get("index") != parent_idx:
+                continue
+            instrs = group.get("instructions")
+            if isinstance(instrs, list):
+                if inner_idx >= len(instrs):
+                    return None, True
+                norm = _normalize_instruction(
+                    instrs[inner_idx], inner_idx, account_keys, index_key="inner_index"
+                )
+                meta_pid = norm.get("program_id")
+                if isinstance(meta_pid, str) and meta_pid and meta_pid != expected_pid:
+                    return None, True
+                return {
+                    "parent_instruction_index": parent_idx,
+                    "inner_index": inner_idx,
+                }, False
+
+    return {
+        "parent_instruction_index": parent_idx,
+        "inner_index": inner_idx,
+    }, False
+
+
+def _extract_hex_custom_from_reason(reason: str | None) -> int | None:
+    if not isinstance(reason, str):
+        return None
+    match = _CUSTOM_HEX_ERR_RE.search(reason)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1), 16)
+    except ValueError:
+        return None
+
+
+def _finalize_diagnosis(
+    base_payload: dict[str, Any],
+    log_parts: tuple[list[str], list[str]],
+    *,
+    outcome: str | None = None,
+    status: str | None = None,
+    diagnosis_status: str,
+    insufficient_evidence: bool,
+    diagnosis: str,
+    decoded: bool | None,
+    program_id: str | None = None,
+    error_code: str | None = None,
+    instruction_index: int | None = None,
+    inner_instruction: dict[str, Any] | None = None,
+    evidence_log_line: str | None = None,
+    confidence: str = "low",
+    registry_entry: errors.RegistryEntry | None = None,
+    include_finding: bool = True,
+) -> str:
+    """Populate normalized diagnosis fields and enforce bounded JSON output."""
+    if outcome is not None:
+        base_payload["outcome"] = outcome
+    if status is not None:
+        base_payload["status"] = status
+
+    prog_label = rpc.KNOWN_PROGRAMS.get(program_id) if program_id else None
+    update_fields: dict[str, Any] = {
+        "diagnosis_status": diagnosis_status,
+        "insufficient_evidence": insufficient_evidence,
+        "diagnosis": diagnosis,
+        "decoded": decoded,
+        "program_id": program_id,
+        "program_label": prog_label,
+        "error_code": error_code,
+        "instruction_index": instruction_index,
+        "inner_instruction": inner_instruction,
+        "evidence_log_line": evidence_log_line,
+        "confidence": confidence,
+    }
+    if not include_finding:
+        update_fields["findings"] = []
+    else:
+        finding_obj: dict[str, Any] = {
+            "finding": diagnosis,
+            "instruction_index": instruction_index,
+            "inner_instruction": inner_instruction,
+            "program_id": program_id,
+            "error_code": error_code,
+            "decoded": bool(decoded),
+            "evidence_log_line": evidence_log_line,
+            "confidence": confidence,
+        }
+        if registry_entry is not None:
+            finding_obj["error_name"] = registry_entry.name
+            finding_obj["error_number"] = registry_entry.code
+            finding_obj["registry_group"] = registry_entry.group
+            finding_obj["source_url"] = registry_entry.source_url
+            update_fields["error_name"] = registry_entry.name
+            update_fields["error_number"] = registry_entry.code
+            update_fields["registry_group"] = registry_entry.group
+            update_fields["source_url"] = registry_entry.source_url
+        update_fields["findings"] = [finding_obj]
+
+    base_payload.update(update_fields)
+    return _enforce_output_ceiling(base_payload, log_parts=log_parts)
+
+
+def _build_diagnosis_payload(
+    *,
+    tx_raw: dict[str, Any],
+    signature: str,
+    network: str,
+    endpoint_source: str,
+    commitment: str,
+    latency_ms: Any,
+) -> str:
+    analysis, log_parts = _assemble_transaction_analysis(
+        tx_raw=tx_raw,
+        signature=signature,
+        network=network,
+        endpoint_source=endpoint_source,
+        commitment=commitment,
+        latency_ms=latency_ms,
+    )
+
+    raw_meta = tx_raw.get("meta")
+    tx_obj = tx_raw.get("transaction") if isinstance(tx_raw.get("transaction"), dict) else {}
+    message = tx_obj.get("message") if isinstance(tx_obj.get("message"), dict) else {}
+    raw_instructions = message.get("instructions")
+    account_keys = _extract_account_keys(message, raw_meta if isinstance(raw_meta, dict) else {})
+
+    base_payload: dict[str, Any] = {
+        "ok": True,
+        "outcome": analysis["outcome"],
+        "status": analysis["status"],
+        "found": True,
+        "signature": analysis["signature"],
+        "network": analysis["network"],
+        "endpoint_source": analysis["endpoint_source"],
+        "commitment": analysis["commitment"],
+        "latency_ms": analysis["latency_ms"],
+        "slot": analysis["slot"],
+        "block_time": analysis["block_time"],
+        "version": analysis["version"],
+        "fee_lamports": analysis["fee_lamports"],
+        "compute_units_consumed": analysis["compute_units_consumed"],
+        "error": analysis["error"],
+        "instruction_indexing_convention": _INSTRUCTION_INDEXING_CONVENTION,
+        "logs_trust": analysis["logs_trust"],
+        "logs_notice": analysis["logs_notice"],
+        "logs": analysis["logs"],
+        "logs_total": analysis["logs_total"],
+        "logs_truncated": analysis["logs_truncated"],
+        "truncated": analysis["truncated"],
+    }
+
+    if not isinstance(raw_meta, dict):
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            outcome="unknown",
+            status="unknown",
+            diagnosis_status="inconclusive",
+            insufficient_evidence=True,
+            diagnosis=(
+                "Transaction metadata (meta) is missing or malformed; "
+                "execution outcome and failure cause cannot be established."
+            ),
+            decoded=False,
+        )
+
+    if "err" in raw_meta:
+        raw_err = raw_meta.get("err")
+    elif isinstance(raw_meta.get("status"), dict) and "Err" in raw_meta["status"]:
+        raw_err = raw_meta["status"]["Err"]
+    else:
+        raw_err = None
+
+    if raw_err is None:
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            outcome="succeeded",
+            status="succeeded",
+            diagnosis_status="succeeded",
+            insufficient_evidence=False,
+            diagnosis="Transaction succeeded on-chain with no execution error.",
+            decoded=None,
+            confidence="high",
+            include_finding=False,
+        )
+
+    base_payload["outcome"] = "failed_on_chain"
+    base_payload["status"] = "failed_on_chain"
+
+    err_info = _parse_raw_error_details(raw_err)
+    reported_idx = err_info["reported_top_index"]
+    custom_code = err_info["custom_code"]
+    error_code_str = err_info["error_code"]
+
+    top_idx_valid = (
+        reported_idx is not None
+        and isinstance(raw_instructions, list)
+        and 0 <= reported_idx < len(raw_instructions)
+    )
+    resolved_top_idx: int | None = reported_idx if top_idx_valid else None
+    top_program_id = (
+        _resolve_raw_instruction_program_id(raw_instructions, reported_idx, account_keys)
+        if top_idx_valid and reported_idx is not None
+        else None
+    )
+
+    if err_info["kind"] in ("malformed_instruction_error", "malformed_error") or (
+        reported_idx is not None and not top_idx_valid
+    ):
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="inconclusive",
+            insufficient_evidence=True,
+            diagnosis=(
+                "Transaction failed on-chain, but transaction error metadata is incomplete or "
+                "references an out-of-range top-level instruction index; diagnosis is inconclusive."
+            ),
+            decoded=False,
+            error_code=error_code_str,
+        )
+
+    trace = _trace_execution_logs(raw_meta.get("logMessages"))
+    if not trace["has_logs"]:
+        msg = (
+            f"Transaction failed at top-level instruction index {resolved_top_idx}, "
+            "but program logs are missing; insufficient evidence to verify the failing "
+            "program or error mapping."
+            if resolved_top_idx is not None
+            else "Transaction failed on-chain, but program logs are missing; insufficient evidence for diagnosis."
+        )
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="inconclusive",
+            insufficient_evidence=True,
+            diagnosis=msg,
+            decoded=False,
+            program_id=top_program_id,
+            error_code=error_code_str,
+            instruction_index=resolved_top_idx,
+        )
+
+    if resolved_top_idx is None:
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="inconclusive" if error_code_str is None else "unknown_error",
+            insufficient_evidence=error_code_str is None,
+            diagnosis=(
+                f"Transaction failed with transaction-level error ({error_code_str or 'unknown'}) "
+                "outside an indexed instruction; no verified numeric program mapping applies."
+            ),
+            decoded=False,
+            error_code=error_code_str,
+        )
+
+    top_bucket = trace["events_by_top_idx"].get(resolved_top_idx)
+    fail_event = top_bucket.get("first_failure") if isinstance(top_bucket, dict) else None
+    if not isinstance(fail_event, dict):
+        reason_hint = (
+            "validator truncated program logs before the failure line"
+            if trace["validator_log_truncated"]
+            else f"no matching failure log line was found for top-level instruction index {resolved_top_idx}"
+        )
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="inconclusive",
+            insufficient_evidence=True,
+            diagnosis=(
+                f"Transaction failed at top-level instruction index {resolved_top_idx}, "
+                f"but {reason_hint}; diagnosis is inconclusive."
+            ),
+            decoded=False,
+            program_id=top_program_id,
+            error_code=error_code_str,
+            instruction_index=resolved_top_idx,
+        )
+
+    failing_pid = _sanitize_untrusted_text(str(fail_event["program_id"]), max_len=64)[0]
+    fail_depth = fail_event.get("depth")
+    logged_top_pid = top_bucket.get("top_program_id") if isinstance(top_bucket, dict) else None
+
+    if top_program_id is not None and (
+        (fail_depth == 1 and failing_pid != top_program_id)
+        or (logged_top_pid is not None and logged_top_pid != top_program_id)
+    ):
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="inconclusive",
+            insufficient_evidence=True,
+            diagnosis=(
+                f"Log invocation alignment mismatch at top-level instruction index {resolved_top_idx}; "
+                "refusing to attribute failure across mismatched programs."
+            ),
+            decoded=False,
+            error_code=error_code_str,
+            instruction_index=resolved_top_idx,
+        )
+
+    inner_instruction: dict[str, Any] | None = None
+    if isinstance(fail_depth, int) and fail_depth >= 2:
+        inner_instruction, inner_conflict = _resolve_verified_inner_instruction(
+            raw_meta.get("innerInstructions"),
+            account_keys,
+            parent_idx=resolved_top_idx,
+            inner_idx=fail_event.get("inner_index"),
+            expected_pid=failing_pid,
+        )
+        if inner_conflict:
+            inner_instruction = None
+
+    evidence_fail_line: str = fail_event["fail_line"]
+    anchor_errors: list[tuple[errors.ParsedAnchorLogError, str]] = fail_event.get("anchor_errors", [])
+    matched_anchor: tuple[errors.ParsedAnchorLogError, str] | None = None
+    if anchor_errors:
+        if custom_code is not None:
+            for parsed_a, raw_a in reversed(anchor_errors):
+                if parsed_a.error_number == custom_code:
+                    matched_anchor = (parsed_a, raw_a)
+                    break
+        if matched_anchor is None and custom_code is None:
+            matched_anchor = anchor_errors[-1]
+
+    location_desc = (
+        f"top-level instruction index {resolved_top_idx} "
+        f"(inner instruction {inner_instruction['inner_index']} via CPI from {top_program_id})"
+        if inner_instruction is not None and top_program_id is not None
+        else f"top-level instruction index {resolved_top_idx}"
+    )
+
+    # 1. Explicit AnchorError log line check (never infer Anchor from bare Custom: N)
+    if matched_anchor is not None:
+        parsed_a, anchor_log_line = matched_anchor
+        anchor_entry = errors.lookup_anchor_framework_error(parsed_a)
+        code_val = error_code_str or f"Custom: {parsed_a.error_number}"
+        if anchor_entry is not None:
+            return _finalize_diagnosis(
+                base_payload,
+                log_parts,
+                diagnosis_status="recognized_error",
+                insufficient_evidence=False,
+                diagnosis=(
+                    f"Anchor framework error {anchor_entry.name} ({anchor_entry.code}) at "
+                    f"{location_desc} in program {failing_pid}: {anchor_entry.meaning}"
+                ),
+                decoded=True,
+                program_id=failing_pid,
+                error_code=code_val,
+                instruction_index=resolved_top_idx,
+                inner_instruction=inner_instruction,
+                evidence_log_line=anchor_log_line,
+                confidence="high",
+                registry_entry=anchor_entry,
+            )
+        return _finalize_diagnosis(
+            base_payload,
+            log_parts,
+            diagnosis_status="unknown_error",
+            insufficient_evidence=False,
+            diagnosis=(
+                f"Unmapped Anchor program error {parsed_a.error_name} ({parsed_a.error_number}) at "
+                f"{location_desc} in program {failing_pid}; not a framework-level error in the verified registry."
+            ),
+            decoded=False,
+            program_id=failing_pid,
+            error_code=code_val,
+            instruction_index=resolved_top_idx,
+            inner_instruction=inner_instruction,
+            evidence_log_line=anchor_log_line,
+            confidence="high",
+        )
+
+    # 2. Program-identity-gated lookup (System, SPL Token, Associated Token Account ONLY)
+    hex_code = _extract_hex_custom_from_reason(fail_event.get("fail_reason"))
+    lookup_code = custom_code if custom_code is not None else hex_code
+    if lookup_code is not None and (custom_code is None or hex_code is None or custom_code == hex_code):
+        reg_entry = errors.lookup_program_error(failing_pid, lookup_code)
+        if reg_entry is not None:
+            prog_label = rpc.KNOWN_PROGRAMS.get(failing_pid) or reg_entry.group
+            return _finalize_diagnosis(
+                base_payload,
+                log_parts,
+                diagnosis_status="recognized_error",
+                insufficient_evidence=False,
+                diagnosis=(
+                    f"{prog_label} error {reg_entry.name} ({reg_entry.code}) at "
+                    f"{location_desc} ({failing_pid}): {reg_entry.meaning}"
+                ),
+                decoded=True,
+                program_id=failing_pid,
+                error_code=error_code_str or f"Custom: {reg_entry.code}",
+                instruction_index=resolved_top_idx,
+                inner_instruction=inner_instruction,
+                evidence_log_line=evidence_fail_line,
+                confidence="high",
+                registry_entry=reg_entry,
+            )
+
+    # 3. Unknown program or unknown/unverified error code -> NEVER guess
+    prog_label = rpc.KNOWN_PROGRAMS.get(failing_pid)
+    label_suffix = f" ({prog_label})" if prog_label else ""
+    code_display = error_code_str or (f"Custom: {lookup_code}" if lookup_code is not None else "unknown")
+    return _finalize_diagnosis(
+        base_payload,
+        log_parts,
+        diagnosis_status="unknown_error",
+        insufficient_evidence=False,
+        diagnosis=(
+            f"Unknown or unverified error ({code_display}) at {location_desc} "
+            f"in program {failing_pid}{label_suffix}; no verified mapping is available in the static registry."
+        ),
+        decoded=False,
+        program_id=failing_pid,
+        error_code=code_display,
+        instruction_index=resolved_top_idx,
+        inner_instruction=inner_instruction,
+        evidence_log_line=evidence_fail_line,
+        confidence="high",
+    )
+
+
+def solana_diagnose_transaction(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    """Produce an evidence-backed, read-only diagnosis of a Solana transaction."""
+    del kwargs
+
+    diag_extra = {
+        "found": None,
+        "diagnosis_status": "invalid_input",
+        "insufficient_evidence": True,
+        "decoded": None,
+        "program_id": None,
+        "error_code": None,
+        "instruction_index": None,
+        "inner_instruction": None,
+        "evidence_log_line": None,
+        "confidence": None,
+        "findings": [],
+        "instruction_indexing_convention": _INSTRUCTION_INDEXING_CONVENTION,
+    }
+    fetched, error_json = _fetch_transaction_payload(
+        tool_name="solana_diagnose_transaction",
+        args=args,
+        error_extra=diag_extra,
+    )
+    if error_json is not None or fetched is None:
+        # Ensure rpc_error carries matching diagnosis_status rather than invalid_input.
+        if error_json is not None:
+            try:
+                parsed = json.loads(error_json)
+                if isinstance(parsed, dict) and parsed.get("outcome") in ("rpc_error", "invalid_input"):
+                    parsed["diagnosis_status"] = parsed["outcome"]
+                    return json.dumps(parsed)
+            except Exception:
+                pass
+        return error_json or _outcome_error_json(
+            outcome="rpc_error",
+            code="INTERNAL_ERROR",
+            message="Transaction fetch failed unexpectedly.",
+            extra={**diag_extra, "diagnosis_status": "rpc_error"},
+        )
+
+    tx_raw = fetched["tx_raw"]
+    if tx_raw is None:
+        return json.dumps(
+            {
+                "ok": True,
+                "outcome": "not_found",
+                "status": "not_found",
+                "diagnosis_status": "not_found",
+                "insufficient_evidence": False,
+                "found": False,
+                "signature": fetched["signature"],
+                "network": fetched["network"],
+                "endpoint_source": fetched["endpoint_source"],
+                "commitment": fetched["commitment"],
+                "latency_ms": fetched["latency_ms"],
+                "diagnosis": "Transaction not found at the requested commitment level.",
+                "decoded": None,
+                "program_id": None,
+                "program_label": None,
+                "error": None,
+                "error_code": None,
+                "instruction_index": None,
+                "inner_instruction": None,
+                "evidence_log_line": None,
+                "confidence": "high",
+                "findings": [],
+                "instruction_indexing_convention": _INSTRUCTION_INDEXING_CONVENTION,
+            }
+        )
+
+    return _build_diagnosis_payload(
+        tx_raw=tx_raw,
+        signature=fetched["signature"],
+        network=fetched["network"],
+        endpoint_source=fetched["endpoint_source"],
+        commitment=fetched["commitment"],
+        latency_ms=fetched["latency_ms"],
+    )
+
+
 TOOL_HANDLERS: dict[str, Callable[..., str]] = {
     "solana_check_rpc": solana_check_rpc,
     "solana_analyze_transaction": solana_analyze_transaction,
     "solana_get_account_info": solana_get_account_info,
     "solana_simulate_transaction": solana_simulate_transaction,
+    "solana_diagnose_transaction": solana_diagnose_transaction,
 }
 
 __all__ = [
@@ -1638,5 +2427,6 @@ __all__ = [
     "solana_analyze_transaction",
     "solana_get_account_info",
     "solana_simulate_transaction",
+    "solana_diagnose_transaction",
     "TOOL_HANDLERS",
 ]
